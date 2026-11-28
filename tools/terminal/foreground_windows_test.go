@@ -11,6 +11,7 @@ import (
 )
 
 func TestForegroundCancelDoesNotRunRemainingCommands(t *testing.T) {
+	requirePOSIXShell(t)
 	for _, timeout := range []bool{false, true} {
 		t.Run(map[bool]string{false: "cancel", true: "timeout"}[timeout], func(t *testing.T) {
 			dir := t.TempDir()
@@ -24,7 +25,7 @@ func TestForegroundCancelDoesNotRunRemainingCommands(t *testing.T) {
 			}
 			done := make(chan error, 1)
 			go func() {
-				_, err := bash.RunForeground(ctx, blockingCommand(), BashExecOptions{Timeout: budget, TimeoutSet: true})
+				_, err := bash.RunForeground(ctx, blockingCommand(), Options{Timeout: budget, TimeoutSet: true})
 				done <- err
 			}()
 			deadline := time.Now().Add(5 * time.Second)

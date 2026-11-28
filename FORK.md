@@ -1,100 +1,71 @@
-# Fork notes (kksty/cyber-harness)
+# Saker fork of cyber-harness
 
-This checkout is the **fork** `kksty/cyber-harness` of
-`chainreactors/cyber-harness`. Tianwu consumes the `cyber-harness` Hub and `cyber-scan` node built
-from this tree; upstream code is never edited in the tianwu repository.
+Saker uses the Hub and scan node from the `saker/fixes` branch of
+[kksty/cyber-harness](https://github.com/kksty/cyber-harness). Upstream lives at
+[chainreactors/cyber-harness](https://github.com/chainreactors/cyber-harness).
 
 ## Remotes and branches
 
-| Remote | URL | Role |
+| Remote | Branch | Role |
 |---|---|---|
-| `upstream` | `https://github.com/chainreactors/cyber-harness.git` | original project |
-| `origin` | `https://github.com/kksty/cyber-harness.git` | our fork |
+| `upstream` | `master` | Upstream source |
+| `origin` | `master` | Merge base of the fork, published |
+| `origin` | `saker/fixes` | Maintained Saker fork |
 
-- `master` tracks `upstream/master` and carries **no local commits**.
-  The local ref can lag the upstream base already used by the patch branch;
-  update it with the sync procedure before the next rebase. The 2026-11-09
-  patch-branch rebase used `6d5a4a7a` (`refactor: simplify package globals and
-  centralize mutations (#198)`), including upstream #196, #197 and #198.
-- `tianwu/fixes` is the patch branch on top of `master`. **Since 2026-11-23 it
-  moves forward only: upstream is merged in on a `chore/*` worktree branch and
-  `tianwu/fixes` is fast-forwarded to that merge.** Do not rebase it and do not
-  force-push it; the reasons are in [Sync upstream](#sync-upstream).
-
-2026-11-13 publication: the maintained fork branch is `tianwu/fixes`.
-Consolidate the validated #200 rebase, OpenCode conversation routing and scan
-test-fixture corrections there; temporary `codex/*` worktrees are review
-history, not additional maintained remote branches. Before replacing the old
-patch tip, verify its 12 patches remain equivalent and use a force-with-lease
-that names the exact fetched remote tip. *(Retired 2026-11-23: the branch is now
-fast-forwarded to a merge and never force-pushed — see
-[Sync upstream](#sync-upstream).)* Preserve the prior local tips for
-rollback; do not push or merge into the upstream project.
-
-## rc10 split (2026-11-16)
-
-Rebased all 16 fork commits onto upstream `21e62cfd` (rc10). The tool-exclusion
-patch now belongs to `cmd/cyber-scan`; the Hub stays profile-neutral. Session
-rotation preserves SingleTask while retaining upstream's compact/resume history
-snapshot handling. The prior tip is retained locally as
-`codex/before-rc10-20261116` for rollback. Tianwu starts a Hub + scan node pair
-for one shared model gateway connection, configures the model on the Hub, and
-pins AOP to the node's hex id. IOA accepts that same registered node id.
-
-Build `./cmd/cyber-harness` and `./cmd/cyber-scan` with sqlite resource tags;
-only the Hub uses `full`. The scan command includes its complete scanner
-profile without that tag. No combined `aiscan web` executable is used by this
-version of Tianwu.
+`master` is not a mirror of upstream: it carries the fork's patches (see
+[Local patches](#local-patches)), merged through `chore/harness-sync`, and
+`saker/fixes` adds the fork-only commits on top of it. `master` may lag
+`upstream/master` by the commits not merged yet, so compare both sides before
+assuming either one is current. The maintained fork uses merge commits and
+fast-forward updates.
 
 ## Sync upstream
 
-2026-11-12 local validation: this worktree is `codex/upstream-sync-20261112`
-at `ee8776fa`, rebased onto upstream `f4b1fb2f` (#200). All 12 existing
-commits retain identical patch semantics (`git range-diff` reports `=`);
-no newly equivalent patch was found. The upstream scanner CLI/configuration
-and compaction simplifications are kept unchanged. The uncommitted OpenCode
-changes were copied from the original `codex/opencode-session` worktree, which
-remains untouched; neither remote branch has been rewritten or pushed.
-The default package checks, Windows production build and Tianwu's three real
-harness contract tests pass with isolated configuration/coreutils. The initial
-full scanner worker assertions/spray fixture panic and Windows no-netgo
-manifest assertion also reproduced at `3d84434c`; the test-only correction
-below now passes these suites with production tags. Browser tests
-retain the real USERPROFILE while Rod creates temporary browser profiles:
-a synthetic USERPROFILE makes Windows Chrome reject debugging on both bases;
-normal-profile Playwright and Katana checks pass. See Tianwu's
-`docs/harness/upstream-sync-2026-11-12.md`
-for commands, ownership checks and deployment boundaries.
-
-**2026-11-23 policy — merge + fast-forward, never force.** Upstream is brought
-in with a merge commit on a short-lived `chore/*` branch cut from `tianwu/fixes`;
-`tianwu/fixes` is then fast-forwarded to that merge. The earlier instruction
-below ("rebase and do not merge upstream into the patch branch") is retired: it
-required `push --force-with-lease` after every sync, and this project does not
-rewrite published history. Merging only on `tianwu/fixes` means no patch is ever
-replayed onto a different base, so the rebase's benefit (linear history) buys
-nothing here and costs traceability — every Tianwu patch and every historical
-build keeps the commit id it was built from.
+Fetch the two remotes separately. Compare the published fork with upstream
+before creating a review worktree. `git cherry` can identify identical
+patches. For refactored code, compare the affected behavior and its tests.
 
 ```sh
-git fetch origin upstream
-git worktree add -b chore/harness-sync <path> tianwu/fixes
-cd <path>
-git merge upstream/master          # resolve conflicts in the worktree, never on tianwu/fixes
-# rebuild + validate from Tianwu before publishing:
-#   pwsh -File scripts/gate.ps1 -harness-dir <path>     (steps 5-7: proto drift, harness build)
-#   go test ./... -p 1 -count=1                         (Tianwu)
-git push origin chore/harness-sync:tianwu/fixes   # fast-forward only; no --force
+git fetch origin
+git fetch upstream
+git rev-list --left-right --count upstream/master...origin/saker/fixes
+git cherry upstream/master origin/saker/fixes
+git worktree add -b chore/harness-sync ../harness-sync origin/saker/fixes
+git -C ../harness-sync merge upstream/master
 ```
 
-Resolve conflicts in the worktree. Do not edit `tianwu/fixes` in place, and do
-not force-push it. After the merge, rebuild and reinstall the binary (below) and
-rerun the Tianwu validation.
+For each merge conflict, check the upstream behavior and the contract the fork
+test protects. If upstream supersedes a patch, keep the upstream implementation
+and record the replacement in [Superseded patches](#superseded-patches).
+During review, compare the worktree with both parents and run the tests for
+the touched contracts.
 
-**When upstream ships an equivalent fix, delete our duplicate patch instead of
-keeping a second implementation.** Record the dropped commit in
-[Superseded patches](#superseded-patches) below and rerun the package tests that
-covered it. Do not keep a patch just because it has been there for a while.
+From the Saker checkout, compare its generated AOP files with the candidate
+fork using `go run ./cmd/saker-gate -check-aop-protos -harness-dir ../harness-sync`.
+Run the affected package tests before updating `saker/fixes`. Publish approved
+changes as a fast-forward of the remote fork branch.
+
+On 2026-11-24, upstream `master` at `585d8643` was an ancestor of the
+published fork at `8f61e0d4`. The merge retained the upstream search extension
+and the fork's OpenCode request routing. All 12 generated AOP files matched
+the Saker checkout at `425e6175`.
+
+On 2026-11-26, upstream `master` at `86c5acea` was merged into the published
+fork. This sync carries a configuration-format breaking change (#205): the
+harness no longer accepts the `extensions:` envelope, and every extension
+section is a flat top-level key. The Hub's strict validator rejects sections it
+does not declare, so a single file can no longer serve both processes: Saker now
+writes the shared-only projection for the Hub and the full document for the scan
+node. Conflict resolution kept both sides where they are independent:
+`cmd/cyber-scan/config.go` keeps the fork's MCP section and the upstream
+gateway/proxy fields; `extensions.go` keeps the upstream gateway bindings plus
+the fork's `CYBER_EXCLUDE_TOOLS` subagent gate; `docs/configuration.md` was
+rebuilt from the upstream text with the fork's guardrail sections adapted to
+flat sections. The upstream renames were applied to the fork's own code and
+tests (`tools/mcp.ServerConfig` → `tools/mcp.Config`, `terminal.BashExecOptions`
+→ `terminal.Options`). Merging into `saker/fixes` used the standard
+merge + fast-forward flow; all 12 generated AOP files still matched the Saker
+checkout.
 
 ## Local patches
 
@@ -108,7 +79,7 @@ covered it. Do not keep a patch just because it has been there for a while.
 2. **`feat(usage): report the resolved context_window with token usage`**
    `agent/retry.go`, `agent/loop.go`, `agent/loop_test.go`.
    The model window is resolved inside the agent (`ModelContextWindow`) but a
-   control plane only saw `context_tokens`, so Tianwu duplicated the model table
+   control plane only saw `context_tokens`, so Saker duplicated the model table
    to place its 85% handoff line (D80) — wrong for any model whose real window
    differs from the profile fallback. `usage.detail.context_window` now carries
    the resolved window, and the transcript keeps it scalar instead of summing it
@@ -121,8 +92,8 @@ covered it. Do not keep a patch just because it has been there for a while.
    `operation.WorkDirFromContext`).
    Upstream AOP has no session working directory: `OpenSessionRequest` has no
    work-dir field and one agent process serves every run, so tools resolve
-   relative paths against the agent's process directory. Tianwu sends a work-dir
-   extension on `OpenSessionRequest` (`type.googleapis.com/tianwu.WorkDir`,
+   relative paths against the agent's process directory. Saker sends a work-dir
+   extension on `OpenSessionRequest` (`type.googleapis.com/saker.WorkDir`,
    JSON `{"work_dir":"<absolute path>"}`); the agent stores it per session
    (`SessionOptions.WorkDir` → `agent.Config.WorkDir`), puts it in each tool
    invocation's `operation.Invocation.WorkDir`, and the files/playwright tools
@@ -150,13 +121,13 @@ covered it. Do not keep a patch just because it has been there for a while.
    The harness always installs the native `subagent` tool once a session
    configuration exists; `--tools` only selects search/browser/record and
    `--no-agent` removes the whole agent. A subagent child session is created
-   outside Tianwu's ledger (no run/usage/parent/cancel record), so Tianwu starts
+   outside Saker's ledger (no run/usage/parent/cancel record), so Saker starts
    every host with `CYBER_EXCLUDE_TOOLS=subagent` and keeps
    `--allow-native-subagent` as the explicit operator escape hatch. The
    variable is an exclusion list owned by the host process, not a prompt rule.
    Tests: `go test ./cmd/aiscan`.
 
-6. **Native command invocation directories** (2026-11-06, Tianwu D127)
+6. **Native command invocation directories** (2026-11-06, Saker D127)
    The control plane and shell already pass the per-session working directory
    into Execution.Dir. Scanner commands instead resolved file flags against
    their shared startup Base.WorkDir, so a shell-created case/raw directory
@@ -176,7 +147,7 @@ covered it. Do not keep a patch just because it has been there for a while.
    binding and passes on the new one. Rollback: restore the previous checkout
    and rebuild the executor; no user data migration is performed.
 
-7. **Null device arguments and environment contracts** (2026-11-06, Tianwu D129)
+7. **Null device arguments and environment contracts** (2026-11-06, Saker D129)
    Touch passed `/dev/null` to the built-in curl output flag on Windows.
    The embedded shell already maps null redirection correctly; curl instead
    joined that path to the case directory. Its file resolver now maps the
@@ -191,7 +162,7 @@ covered it. Do not keep a patch just because it has been there for a while.
    Rollback: restore the prior fork revision and rebuild the executor; no data
    migration or system configuration change is involved.
 
-8. **Externally scheduled AOP mailboxes** (2026-11-06, Tianwu D129)
+8. **Externally scheduled AOP mailboxes** (2026-11-06, Saker D129)
    Idle native sessions can start automatic model turns on peer/background
    input. A control plane owns tracked turn admission and pause, so its
    existing workspace extension now forwards the runtime's SingleTask option.
@@ -202,12 +173,12 @@ covered it. Do not keep a patch just because it has been there for a while.
    No tools are removed and no model, strategy or fee policy is introduced.
    Tests: AOP extension -> runtime -> idle delivery -> explicit execution,
    repeated manual turns, rotation, active delivery, and the existing native
-   automatic-session tests. Tianwu observes new directed commander messages
+   automatic-session tests. Saker observes new directed commander messages
    and wakes its own paused-aware scheduler; historical replay never does.
    Rollback requires rebuilding both executables from matching revisions;
    there is no user-data migration.
 
-9. **`fix(provider): fail fast on quota-exhausted 429`** (2026-11-11, Tianwu D67/D95)
+9. **`fix(provider): fail fast on quota-exhausted 429`** (2026-11-11, Saker D67/D95)
    `agent/provider/errors.go`, `agent/provider/types.go`, `agent/retry.go`,
    tests in `agent/retry_test.go` and `agent/provider/errors_test.go`.
    A gateway may report an exhausted account as HTTP 429 (WorkBuddy answers
@@ -223,10 +194,10 @@ covered it. Do not keep a patch just because it has been there for a while.
    per D67/D95. Tests: quota 429 call count == 1 with the body preserved, plain
    429 still retryable, provider classification table.
 
-10. **OpenCode Go conversation routing** (2026-11-12, Tianwu D149)
+10. **OpenCode Go conversation routing** (2026-11-12, Saker D149)
     OpenCode Go uses `https://opencode.ai/inference/go/openai/v1` and expects
     a stable `x-opencode-session` plus the client's own User-Agent. The existing
-    OpenAI adapter only set Authorization; Tianwu's AOP request has no vendor
+    OpenAI adapter only set Authorization; Saker's AOP request has no vendor
     HTTP-header injection contract, so this fix belongs at the provider boundary.
     The OpenAI adapter now binds headers per request for non-streaming, SSE,
     catalogue and auxiliary requests. The exact HTTPS opencode.ai hostname is
@@ -245,13 +216,13 @@ covered it. Do not keep a patch just because it has been there for a while.
     hostname boundaries, cache-key preservation and compaction rotation.
     `CYBER_TEST_OPENCODE_KEY` explicitly opts into `TestOpenCodeLiveChatAndStream`;
     it is skipped by default and never saves the key. Actual Go non-streaming
-    and streaming requests passed during Tianwu's review.
+    and streaming requests passed during Saker's review.
     Rollback: retain the previous executable and rebuild without this patch;
     no schema, stored credentials or project data are migrated. The same
     OpenCode patch was validated on `codex/opencode-session` and this rebased
     `codex/upstream-sync-20261112` worktree. Publication consolidates the #200
     base and test-fixture corrections into the sole maintained patch branch,
-    `tianwu/fixes`, using the checked remote-tip lease described above.
+    `saker/fixes`, using the checked remote-tip lease described above.
 
 11. **Scanner test resource and Windows manifest alignment** (2026-11-12)
     Test-only changes in `tools/scan/main_test.go`,
@@ -268,7 +239,7 @@ covered it. Do not keep a patch just because it has been there for a while.
     suite and focused manifest checks. No scanner/dependency runtime behavior
     is changed; missing crawl resources still need validation in the dependency.
 
-12. **Session-stable system prompt for prefix caching** (2026-11-15, Tianwu cache audit)
+12. **Session-stable system prompt for prefix caching** (2026-11-15, Saker cache audit)
     `agent/session/runtime.go`, `agent/session/dependencies.go`,
     `exts/prompt/defaults.go`, `agent/session/prompt_test.go`.
     `resolveSystemPrompt` used `time.Now()` for the Environment `Current Time`
@@ -277,20 +248,20 @@ covered it. Do not keep a patch just because it has been there for a while.
     cache missed the entire history (first request of wake 2: 86k input,
     cache_read 0; subsequent requests in the same run hit 90%+ because the
     system was resolved once). The system now carries `Session Started`
-    (Runtime creation time), and Tianwu injects the current time in the new
+    (Runtime creation time), and Saker injects the current time in the new
     user turn, after the stable prefix. Test:
     `go test ./agent/session -run TestSystemPromptTimeIsSessionStable`.
     Rollback: restore the prior fork revision and rebuild the executor; no
     session data or ledger migration is involved.
 
-13. **Accept Tianwu-owned provider metadata** (2026-11-15)
+13. **Accept Saker-owned provider metadata** (2026-11-15)
     `pkg/config/options.go`.
-    Tianwu stores `paused`, `tier`, `fallback`, `max_concurrency` and
+    Saker stores `paused`, `tier`, `fallback`, `max_concurrency` and
     `api_keys` beside the harness fields in the operator's
     `~/.cyber/cyber.yaml`. A standalone `aiscan` (or a test that reads the real
     file) failed the strict config validator with
     `unknown configuration field llm.providers[0].paused`. The struct now
-    accepts those keys and ignores them; Tianwu's filtered per-host runtime copy
+    accepts those keys and ignores them; Saker's filtered per-host runtime copy
     still strips them, so provider behavior and secret handling are unchanged.
     Test: `go test ./cmd/aiscan -run TestInboxHostRejectsRemoteTransport`.
 
@@ -308,7 +279,7 @@ covered it. Do not keep a patch just because it has been there for a while.
     rebuild, configuration change or project migration is required.
 
 15. **`feat(session): accept the control plane's evaluator goal on RunTurn`**
-    (2026-11-18, Tianwu evaluator goal contract)
+    (2026-11-18, Saker evaluator goal contract)
     `agent/session/protocol.go`, `agent/session/session.go`,
     `agent/session/run_goal_test.go`.
     Root cause: the evaluator always derived its goal from the turn input text
@@ -318,7 +289,7 @@ covered it. Do not keep a patch just because it has been there for a while.
     executor's brief. Making the goal part of the prompt would leak the
     evaluator's instructions to the executor and let the evaluator judge the
     executor's own wording. `RunTurnRequest` now accepts the fork extension
-    `type.googleapis.com/tianwu.RunGoal` with JSON
+    `type.googleapis.com/saker.RunGoal` with JSON
     `{"goal":"...","eval_rounds":"..."}`; `RunAOPTurn` carries it into
     `RunInput.EvalGoal` (and `EvalRounds` when the extension supplies pacing,
     overriding `AgentRunOptions.eval_rounds`). `session.go`'s eval branch uses
@@ -343,7 +314,7 @@ covered it. Do not keep a patch just because it has been there for a while.
     `TurnEnded` event with an extra model call (`agent/recap/model.go`, max 256
     tokens). That call's usage is not reported in the turn's token usage, so a
     control plane that accounts per-run spend and pauses/exhausts on quota
-    silently undercounts it. Tianwu reviews work through its decision log and
+    silently undercounts it. Saker reviews work through its decision log and
     handoff receipts, not through recaps, so the reference scan profile no
     longer appends `recapext.New()` and the import is gone. The `exts/recap`
     package itself is unchanged, so embedders that want recaps can still
@@ -379,7 +350,7 @@ covered it. Do not keep a patch just because it has been there for a while.
     migrated.
 
 18. **Pluggable guardrail judges: Policy, LLM, hybrid, shadow and scope**
-    (2026-11-18, Tianwu P4-I guardrail judge)
+    (2026-11-18, Saker P4-I guardrail judge)
     `exts/guardrail/{policy.go,policy_llm.go,policy_hybrid.go,runtime.go,extension.go,jev.go}`,
     `exts/guardrail/{admission_test.go,policy_llm_test.go,policy_hybrid_test.go,extension_config_test.go}`,
     `cmd/cyber-scan/{profile.go,guardrail_provider_test.go}`,
@@ -471,7 +442,7 @@ covered it. Do not keep a patch just because it has been there for a while.
     carry no persisted state.
 
 19. **`docs(neutron): state the template-set default in the quick reference`**
-    (2026-11-20, Tianwu duplicate-submission cleanup)
+    (2026-11-20, Saker duplicate-submission cleanup)
     `tools/neutron/neutron.go`, `tools/neutron/neutron_test.go`.
     Root cause: `QuickReference()` listed `-t <path>` as "Extra template file or
     directory" and said nothing about the default, while the engine treats a `-t`
@@ -490,9 +461,29 @@ covered it. Do not keep a patch just because it has been there for a while.
     is quick-reference text only, so no session data, configuration or ledger
     migration is involved.
 
+20. **Give the Windows shell tests the host's coreutils PATH** (2026-11-26,
+    Windows test reliability)
+    `tools/terminal/testmain_windows_test.go` (new),
+    `tools/terminal/bash_syntax_test.go`, `tools/terminal/foreground_windows_test.go`.
+    Root cause: the bash tool is an embedded POSIX interpreter, so external
+    commands (`cat`, `wc`, `sleep`, …) resolve from PATH. The production host
+    already prepends Git for Windows' `usr\bin` before starting an agent shell
+    (Saker's `host.childEnv`), but `go test ./tools/terminal` ran the interpreter
+    with the bare developer PATH: `cat`/`wc` were "executable file not found in
+    %PATH%" and `sleep 30` exited immediately, so the foreground-cancel
+    regression reported "canceled command continued". A windows-only `TestMain`
+    now performs the same PATH prepend (git-on-PATH sibling first, then Program
+    Files, `%LOCALAPPDATA%\Programs\Git`, scoop, MSYS2). `requirePOSIXShell` now
+    genuinely checks `cat`/`wc`/`sleep` and skips with an install hint when none
+    is found, so a machine without Git/MSYS2 skips instead of failing.
+    Tests: `go test ./tools/terminal -count=1` passes on Windows with Git for
+    Windows installed; without one the affected tests skip.
+    Rollback: delete the windows `TestMain` and restore `requirePOSIXShell` to
+    the empty helper; test-only change, no runtime behavior.
+
 ## Superseded patches
 
-These commits were on `tianwu/fixes` and are intentionally **not** carried after
+These commits were on `saker/fixes` and are intentionally **not** carried after
 the 2026-11-09 rebase. Do not reintroduce them without new evidence.
 
 - **`fix(bash): give foreground shells EOF on stdin`**,
@@ -505,39 +496,38 @@ the 2026-11-09 rebase. Do not reintroduce them without new evidence.
   still wins, and `docs/user/tools.md` documents the EOF / `wait>0` /
   `tmux send-keys` contract. The upstream tests are
   `tools/terminal/interpreter_test.go`; verify with
-  `go test ./tools/terminal`. Tianwu's own regression history stays in
-  tianwu `docs/harness/issue-bash-stdin.md`; the build keeps one
-  implementation.
+  `go test ./tools/terminal`. The regression history is recorded in the fork commits.
+
+Not adopted from upstream: the flat guardrail `Rules` embed added by #205. Upstream
+renamed `JEVConfig` to `Rules`, embedded it in `Config`, and moved
+`level`/`on_error`/`criteria` to the `guardrail` top level. Saker's operator file
+nests those rules under `guardrail.jev`, and the fork's pluggable-judge patch
+(Local patches 18) owns that configuration shape, so the merge kept the fork's
+`Config{JEV JEVConfig}` and `newJEVPolicy`; the guardrail docs, tests and
+`TestNestedJEVRules` were adapted back to the nested shape. Everything else from
+#205 is adopted, including flat root sections for every other extension.
 
 ## Tests
 
-All local patches are covered by tests in their packages:
+Use the regression tests listed with each patch. For provider routing and
+configuration checks, the focused suites are:
 
 ```sh
-go test ./agent ./agent/session ./agent/provider ./tools/terminal ./tools/files \
-  ./tools/playwright ./tools/curl ./tools/gogo ./tools/toolargs ./tools/scan ./cmd/aiscan
+go test ./agent/provider ./pkg/config
 ```
 
 ## Build and deploy
 
-Keep the checkout on `tianwu/fixes` (not `master`) while building: `master`
-has no local patches.
+Use the [Saker quick start](https://github.com/kksty/saker#快速开始) and its
+`scripts/build-harness.*` with the same fork checkout for the Hub and scan
+binaries. The scripts select platform tags and build `cmd/cyber-harness` and
+`cmd/cyber-scan`. Pass the directory of a review worktree explicitly when
+checking an upstream merge.
 
-```sh
-CGO_ENABLED=0 go build -trimpath -buildvcs=false \
-  -tags "forceposix emptytemplates noembed osusergo netgo full sqlite" \
-  -o /path/to/tianwu/bin/aiscan-full.exe ./cmd/aiscan
-```
-
-Replacing the binary while a host is running requires stopping `tw` first.
-Use Tianwu build scripts to select platform tags: Windows deliberately omits
-netgo to preserve the system resolver (D125). Old binary retention or removal
-is an operator choice. The 2026-11-09 build was produced by
-`tianwu/scripts/build-harness.ps1` from the rebased `tianwu/fixes`.
+Record the fork commit and AOP check with the build. Deployment is the built
+`saker` binary plus the data directory; `saker --help` lists every start flag.
 
 ## Rule
 
-Do not reach for an upstream patch before proving our own usage, data, or
-contract is correct. When an upstream change is justified, record the root
-cause, the test, and the rollback path in the commit and in tianwu's
-`agent.md`.
+Confirm whether a bug belongs to the caller, the protocol contract or the fork.
+For each patch, record the cause, regression test and rollback notes in its commit.

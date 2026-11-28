@@ -145,6 +145,7 @@ func buildCyberScanProfile(config config) (*cyberScanProfile, error) {
 		}
 		duration, _ := time.ParseDuration(jevConfig.Timeout)
 		client := jevapi.New(jevConfig.APIKey, jevConfig.Model, duration)
+		client.Endpoint = strings.TrimRight(jevConfig.BaseURL, "/") + "/v1/systemone"
 		values = append(values, extension.Func{LoadFunc: func(scope *extension.Scope) error { return extension.Provide[*jevapi.Client](scope, client) }, CloseFunc: func(context.Context) error { client.Close(); return nil }})
 	}
 	values = append(values, graph...)
@@ -265,7 +266,7 @@ func buildCyberScanProfile(config config) (*cyberScanProfile, error) {
 		// The recap worker is intentionally not installed. It makes one extra
 		// summarization model call after every turn and does not report that
 		// call in token usage, so a control-plane that accounts per-run spend
-		// and pauses on quota would undercount it. Tianwu reviews work through
+		// and pauses on quota would undercount it. Saker reviews work through
 		// its decision log and handoff receipts instead. Embedders that want
 		// recaps can still compose exts/recap explicitly.
 		values = append(values, ptyext.New())

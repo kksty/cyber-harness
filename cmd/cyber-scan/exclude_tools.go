@@ -9,15 +9,15 @@ import (
 // CYBER_EXCLUDE_TOOLS is the deployment's "do not expose these agent tools"
 // list. It exists because some embedded hosts must keep the ledger as the only
 // source of delegation: a model that can call the harness's own `subagent` tool
-// starts work the host cannot see, cancel, or account for (tianwu P0-5). The
+// starts work the host cannot see, cancel, or account for (saker P0-5). The
 // capability itself stays installed where other extensions need it; only the
 // model-facing tool is removed.
 //
 // The value is a comma-separated, case-insensitive list of tool names. Empty or
-// unset means "exclude nothing", which is the historical behaviour: no host that
+// unset means "exclude nothing", which is the historical behavior: no host that
 // has not asked for this gets a different tool surface.
 //
-// Recognised names: "subagent" (the native delegation tool) and "ioa" (the IOA
+// Recognized names: "subagent" (the native delegation tool) and "ioa" (the IOA
 // collaboration surface: client commands, prompt section and console bindings).
 // "ioa" never removes an IOA server: hosts that run one (the Web host) keep their
 // message transport.
