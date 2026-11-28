@@ -37,7 +37,13 @@ func (s *Service) BroadcastAOPEvent(sessionID string, event *aop.Event) {
 	if s == nil || s.hub == nil || sessionID == "" || event == nil || event.Payload == nil {
 		return
 	}
-	recreated, err := s.acceptAOPEvent(sessionID, proto.CloneOf(event))
+	route := aopEventRoute{Timeline: sessionID, Origin: eventOrigin(sessionID, event)}
+	if started := event.GetSessionStarted(); started != nil && started.GetParentSessionId() == sessionID {
+		// A caller that forwards a subagent start onto the parent timeline names
+		// the parent; keep the spawning call with the archived row.
+		route.ParentToolCallID = started.GetParentToolCallId()
+	}
+	recreated, err := s.acceptAOPEvent(sessionID, route, proto.CloneOf(event))
 	if err != nil {
 		slog.Error("persist AOP event", "session", sessionID, "error", err)
 		return
@@ -47,11 +53,36 @@ func (s *Service) BroadcastAOPEvent(sessionID string, event *aop.Event) {
 	}
 }
 
-func (s *Service) acceptAOPEvent(sessionID string, event *aop.Event) (bool, error) {
+// BroadcastChildAOPEvent accepts a subagent event onto its parent's timeline.
+// The event keeps its own session, turn and event identity; parentSessionID is
+// only where it is read and delivered. Node correlation has already happened
+// in the agent pool, which is why the parent tool call travels separately.
+func (s *Service) BroadcastChildAOPEvent(parentSessionID, parentToolCallID string, event *aop.Event) {
+	if s == nil || s.hub == nil || parentSessionID == "" || event == nil || event.Payload == nil {
+		return
+	}
+	route := aopEventRoute{Timeline: parentSessionID, Origin: eventOrigin(parentSessionID, event), ParentToolCallID: parentToolCallID}
+	recreated, err := s.acceptAOPEvent(parentSessionID, route, proto.CloneOf(event))
+	if err != nil {
+		slog.Error("persist child AOP event", "session", parentSessionID, "child_session", event.GetSessionId(), "error", err)
+		return
+	}
+	if recreated {
+		s.broadcastSystemMessage(parentSessionID, SysSessionContextReset, "The node recreated this session; the agent no longer has the earlier conversation in context.", nil)
+	}
+}
+
+func (s *Service) acceptAOPEvent(sessionID string, route aopEventRoute, event *aop.Event) (bool, error) {
 	s.eventMu.Lock()
 	defer s.eventMu.Unlock()
 	if event.SessionId == "" {
 		event.SessionId = sessionID
+	}
+	if route.Timeline == "" {
+		route.Timeline = sessionID
+	}
+	if route.Origin == "" {
+		route.Origin = eventOrigin(sessionID, event)
 	}
 	if event.Id == "" {
 		event.Id = generateID()
@@ -85,7 +116,7 @@ func (s *Service) acceptAOPEvent(sessionID string, event *aop.Event) (bool, erro
 	if s.store != nil {
 		var persisted bool
 		var err error
-		cursor, persisted, err = s.store.appendAOPEvent(context.Background(), sessionID, event, boundary.cursor)
+		cursor, persisted, err = s.store.appendAOPEvent(context.Background(), route, event, boundary.cursor)
 		if err != nil {
 			// Deleting a session also deletes its history. Its remote close and
 			// optional recap may still be in flight; they must not recreate it

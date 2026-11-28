@@ -252,6 +252,9 @@ func (s *sessionProbe) TaskSession(string) (string, bool) { return s.sid, s.foun
 func (s *sessionProbe) BroadcastAOPEvent(_ string, event *aop.Event) {
 	s.aopEvents = append(s.aopEvents, event)
 }
+func (s *sessionProbe) BroadcastChildAOPEvent(_, _ string, event *aop.Event) {
+	s.aopEvents = append(s.aopEvents, event)
+}
 
 func TestForwardAgentEventKeepsEvalOnlyInAOP(t *testing.T) {
 	probe := &sessionProbe{sid: "sess-eval", found: true}

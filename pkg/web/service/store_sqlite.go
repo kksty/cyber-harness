@@ -347,18 +347,65 @@ func (s *SQLiteStore) AddAOPEvent(ctx context.Context, sessionID string, event *
 }
 
 func (s *SQLiteStore) AppendAOPEvent(ctx context.Context, sessionID string, event *aop.Event) (int64, bool, error) {
-	return s.appendAOPEvent(ctx, sessionID, event, 0)
+	return s.appendAOPEvent(ctx, aopEventRoute{Timeline: sessionID, Origin: eventOrigin(sessionID, event)}, event, 0)
 }
 
-func (s *SQLiteStore) appendAOPEvent(ctx context.Context, sessionID string, event *aop.Event, after int64) (cursor int64, persisted bool, err error) {
+// aopEventRoute says where an event is read and who published it. Timeline is
+// the session whose history owns the row; Origin is the event's own session
+// (a child session for a subagent event). ParentToolCallID names the parent
+// invocation that spawned a child.
+type aopEventRoute struct {
+	Timeline         string
+	Origin           string
+	ParentToolCallID string
+}
+
+func eventOrigin(timeline string, event *aop.Event) string {
+	if event != nil && strings.TrimSpace(event.GetSessionId()) != "" {
+		return event.GetSessionId()
+	}
+	return timeline
+}
+
+// ChildSessionRoute resolves a child session to the parent timeline that
+// already holds its events. The answer survives a hub restart because it is
+// read from the archived SessionStarted row, and the node check keeps two
+// agents that happen to use the same session id apart.
+func (s *SQLiteStore) ChildSessionRoute(ctx context.Context, nodeID, childSessionID string) (aopEventRoute, bool, error) {
+	if s == nil || strings.TrimSpace(childSessionID) == "" {
+		return aopEventRoute{}, false, nil
+	}
+	query := s.orm.NewSelect().Model((*aopEventModel)(nil)).
+		Column("session_id", "parent_tool_call_id", "origin_session_id").
+		Where("origin_session_id = ?", childSessionID).
+		Where("origin_session_id <> session_id").
+		OrderExpr("cursor DESC").Limit(1)
+	if strings.TrimSpace(nodeID) != "" {
+		query = query.Where("session_id IN (SELECT id FROM chat_sessions WHERE node_id = ?)", nodeID)
+	}
+	var row aopEventModel
+	if err := query.Scan(ctx, &row); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return aopEventRoute{}, false, nil
+		}
+		return aopEventRoute{}, false, err
+	}
+	return aopEventRoute{Timeline: row.SessionID, Origin: row.OriginSessionID, ParentToolCallID: row.ParentToolCallID}, true, nil
+}
+
+func (s *SQLiteStore) appendAOPEvent(ctx context.Context, route aopEventRoute, event *aop.Event, after int64) (cursor int64, persisted bool, err error) {
 	if event == nil || event.GetMessageDelta() != nil || event.GetToolCallDelta() != nil {
 		return 0, false, nil
 	}
+	sessionID := route.Timeline
 	if strings.TrimSpace(sessionID) == "" {
 		return 0, false, fmt.Errorf("AOP event session_id is required")
 	}
 	if strings.TrimSpace(event.Id) == "" {
 		return 0, false, fmt.Errorf("AOP event id is required")
+	}
+	if strings.TrimSpace(route.Origin) == "" {
+		route.Origin = sessionID
 	}
 	raw, err := protobuf.Marshal(event)
 	if err != nil {
@@ -381,7 +428,7 @@ func (s *SQLiteStore) appendAOPEvent(ctx context.Context, sessionID string, even
 			return lookupErr
 		}
 		if event.GetTurnEnded() != nil && event.TurnId != "" {
-			terminal, err := turnTerminalCursor(ctx, tx, sessionID, event.SessionId, event.TurnId, after)
+			terminal, err := turnTerminalCursor(ctx, tx, sessionID, route.Origin, event.TurnId, after)
 			if err != nil {
 				return err
 			}
@@ -397,6 +444,7 @@ func (s *SQLiteStore) appendAOPEvent(ctx context.Context, sessionID string, even
 		_, err := tx.NewInsert().Model(&aopEventModel{
 			ID: generateID(), SessionID: sessionID, EventID: event.Id, Cursor: cursor,
 			TurnID: event.GetTurnId(), Emitter: event.GetEmitter(), Sequence: event.GetSeq(),
+			OriginSessionID: route.Origin, ParentToolCallID: route.ParentToolCallID,
 			EventProto: raw, CreatedAt: createdAt,
 		}).Exec(ctx)
 		if err == nil {

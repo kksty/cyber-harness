@@ -31,7 +31,7 @@ func TestDeletedSessionDiscardsLateRecapAndCloseEvents(t *testing.T) {
 		{SessionId: id, TurnId: "turn", Payload: &aop.Event_Extension{Extension: value}},
 		{SessionId: id, Payload: &aop.Event_SessionEnded{SessionEnded: &aop.SessionEnded{Reason: "completed"}}},
 	} {
-		if recreated, err := svc.acceptAOPEvent(id, event); err != nil || recreated {
+		if recreated, err := svc.acceptAOPEvent(id, aopEventRoute{}, event); err != nil || recreated {
 			t.Fatalf("late event was not discarded: recreated=%v err=%v", recreated, err)
 		}
 	}

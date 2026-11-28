@@ -197,6 +197,10 @@ func (a *remoteAgent) commandSpecs() []*types.CommandSpec {
 type SessionLookup interface {
 	TaskSession(taskID string) (sessionID string, ok bool)
 	BroadcastAOPEvent(sessionID string, event *aop.Event)
+	// BroadcastChildAOPEvent archives a subagent event on its parent timeline.
+	// The event keeps its own session/turn identity; parentSessionID only says
+	// where it is read, and parentToolCallID names the spawning invocation.
+	BroadcastChildAOPEvent(parentSessionID, parentToolCallID string, event *aop.Event)
 }
 
 // AgentPool manages connected cyber agent nodes. Every member is a node that

@@ -51,11 +51,12 @@ var coreSchema = SchemaModule{
 		{Model: (*aopEventModel)(nil), Name: "idx_aop_events_session", Columns: []string{"session_id", "cursor"}},
 		{Model: (*aopEventModel)(nil), Name: "idx_aop_events_turn", Columns: []string{"turn_id"}},
 		{Model: (*aopEventModel)(nil), Name: "idx_aop_events_event_id", Columns: []string{"session_id", "event_id"}, Unique: true},
+		{Model: (*aopEventModel)(nil), Name: "idx_aop_events_origin", Columns: []string{"origin_session_id", "cursor"}},
 		{Model: (*rawArtifactModel)(nil), Name: "idx_raw_artifacts_created", Columns: []string{"created_at"}},
 	},
 	Tables: map[string][]string{
 		"aop_request_ledger": {"request_id", "method", "request_hash", "response_json", "created_at"},
-		"chat_aop_events":    {"id", "session_id", "event_id", "cursor", "turn_id", "emitter", "sequence", "event_proto", "created_at"},
+		"chat_aop_events":    {"id", "session_id", "event_id", "cursor", "turn_id", "emitter", "sequence", "origin_session_id", "parent_tool_call_id", "event_proto", "created_at"},
 		"chat_sessions":      {"id", "node_id", "status", "archived", "title", "agent_name", "session_json", "created_at", "updated_at"},
 		"raw_artifacts":      {"cursor", "event_id", "event_proto", "created_at"},
 	},

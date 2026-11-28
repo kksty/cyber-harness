@@ -23,16 +23,26 @@ type sessionModel struct {
 type aopEventModel struct {
 	bun.BaseModel `bun:"table:chat_aop_events,alias:event"`
 
-	ID         string        `bun:"id,pk"`
-	SessionID  string        `bun:"session_id,notnull,unique:aop_event_cursor"`
-	EventID    string        `bun:"event_id,notnull"`
-	Cursor     int64         `bun:"cursor,notnull,unique:aop_event_cursor"`
-	TurnID     string        `bun:"turn_id,notnull"`
-	Emitter    string        `bun:"emitter,notnull"`
-	Sequence   uint64        `bun:"sequence,notnull"`
-	EventProto []byte        `bun:"event_proto,type:blob,notnull"`
-	CreatedAt  string        `bun:"created_at,notnull"`
-	Session    *sessionModel `bun:"rel:belongs-to,join:session_id=id,on_delete:cascade"`
+	ID        string `bun:"id,pk"`
+	SessionID string `bun:"session_id,notnull,unique:aop_event_cursor"`
+	EventID   string `bun:"event_id,notnull"`
+	Cursor    int64  `bun:"cursor,notnull,unique:aop_event_cursor"`
+	TurnID    string `bun:"turn_id,notnull"`
+	Emitter   string `bun:"emitter,notnull"`
+	Sequence  uint64 `bun:"sequence,notnull"`
+	// OriginSessionID is the session that published the event. It differs from
+	// SessionID for a subagent event archived on its parent's timeline: the
+	// column says where the event is read, the proto keeps the original
+	// session/turn/event identity.
+	OriginSessionID string `bun:"origin_session_id,notnull"`
+	// ParentToolCallID is the parent's tool call that spawned the child
+	// session. It is fixed when the child announces itself, so a late terminal
+	// still points at the invocation that created it even after the parent
+	// reuses a turn id.
+	ParentToolCallID string        `bun:"parent_tool_call_id,notnull"`
+	EventProto       []byte        `bun:"event_proto,type:blob,notnull"`
+	CreatedAt        string        `bun:"created_at,notnull"`
+	Session          *sessionModel `bun:"rel:belongs-to,join:session_id=id,on_delete:cascade"`
 }
 
 type requestLedgerModel struct {

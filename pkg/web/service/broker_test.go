@@ -118,13 +118,13 @@ func TestFailedPersistenceDoesNotSealTurn(t *testing.T) {
 	if _, err := store.db.Exec(`CREATE TRIGGER reject_event BEFORE INSERT ON chat_aop_events BEGIN SELECT RAISE(FAIL, 'storage unavailable'); END`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.acceptAOPEvent("retry", proto.CloneOf(event)); err == nil {
+	if _, err := svc.acceptAOPEvent("retry", aopEventRoute{}, proto.CloneOf(event)); err == nil {
 		t.Fatal("persistence failure was hidden")
 	}
 	if _, err := store.db.Exec(`DROP TRIGGER reject_event`); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := svc.acceptAOPEvent("retry", proto.CloneOf(event)); err != nil {
+	if _, err := svc.acceptAOPEvent("retry", aopEventRoute{}, proto.CloneOf(event)); err != nil {
 		t.Fatal(err)
 	}
 	stored, err := store.ListAOPEvents(t.Context(), "retry", 10)

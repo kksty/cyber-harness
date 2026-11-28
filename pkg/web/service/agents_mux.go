@@ -230,32 +230,50 @@ func (p *AgentPool) forwardAOPFrame(agent *remoteAgent, correlationID string, ev
 	if event == nil || event.Payload == nil {
 		return
 	}
+	// A subagent publishes on the same node connection as its parent, but with
+	// its own session and turn ids. Resolve the structured parent link first:
+	// the root task lookup below cannot see a child turn, and treating the
+	// child id as a session would either drop the event or archive it on a
+	// timeline nobody watches.
+	ownerID := ""
+	child := false
+	parentCall := ""
 	if p.sessions != nil && event.SessionId != "" {
-		lookup := correlationID
-		if event.TurnId != "" {
-			lookup = event.TurnId
-		}
-		sessionID, ok := p.sessions.TaskSession(lookup)
-		if !ok {
-			switch event.Payload.(type) {
-			case *aop.Event_SessionStarted, *aop.Event_SessionEnded:
-				sessionID = event.SessionId
-			default:
-				// Session commands emit durable AOP messages without a turn ID:
-				// they belong to the Runtime session, not to an LLM turn. The
-				// agent connection also sends those events without reply_to, so
-				// task correlation cannot resolve them. Accept the event only
-				// when this exact agent has the Runtime session open; this keeps
-				// standalone scan telemetry from leaking into chat history.
-				if agent.sessionOpen(event.SessionId) {
+		if resolved, ok := p.resolveChildRoute(agent, event); ok {
+			ownerID, child, parentCall = resolved.Timeline, true, resolved.ParentToolCallID
+		} else {
+			lookup := correlationID
+			if event.TurnId != "" {
+				lookup = event.TurnId
+			}
+			sessionID, ok := p.sessions.TaskSession(lookup)
+			if !ok {
+				switch event.Payload.(type) {
+				case *aop.Event_SessionStarted, *aop.Event_SessionEnded:
 					sessionID = event.SessionId
-				} else {
-					sessionID = ""
+				default:
+					// Session commands emit durable AOP messages without a turn ID:
+					// they belong to the Runtime session, not to an LLM turn. The
+					// agent connection also sends those events without reply_to, so
+					// task correlation cannot resolve them. Accept the event only
+					// when this exact agent has the Runtime session open; this keeps
+					// standalone scan telemetry from leaking into chat history.
+					if agent.sessionOpen(event.SessionId) {
+						sessionID = event.SessionId
+					} else {
+						sessionID = ""
+					}
 				}
 			}
+			ownerID = sessionID
+			child = ownerID != "" && event.SessionId != "" && event.SessionId != ownerID
 		}
-		if sessionID != "" {
-			p.sessions.BroadcastAOPEvent(sessionID, event)
+		if ownerID != "" {
+			if child {
+				p.sessions.BroadcastChildAOPEvent(ownerID, parentCall, event)
+			} else {
+				p.sessions.BroadcastAOPEvent(ownerID, event)
+			}
 		}
 	}
 	if extension := event.GetExtension(); extension != nil && p.store != nil && (extension.MessageIs(new(toolpb.Artifact)) || extension.MessageIs(new(toolpb.Loot))) {
@@ -281,9 +299,23 @@ func (p *AgentPool) forwardAOPFrame(agent *remoteAgent, correlationID string, ev
 			}
 			agent.mu.Unlock()
 			if p.sessions != nil {
-				p.sessions.BroadcastAOPEvent(event.SessionId, &aop.Event{Id: generateID(), SessionId: event.SessionId, TurnId: event.TurnId, Emitter: "cyber.web", EmittedAt: timestamppb.Now(), Payload: &aop.Event_Error{Error: &aop.ProtocolError{Code: "RESULT_ARCHIVE_FAILED", Message: message}}})
+				timeline := ownerID
+				if timeline == "" {
+					timeline = event.SessionId
+				}
+				failure := &aop.Event{Id: generateID(), SessionId: event.SessionId, TurnId: event.TurnId, Emitter: "cyber.web", EmittedAt: timestamppb.Now(), Payload: &aop.Event_Error{Error: &aop.ProtocolError{Code: "RESULT_ARCHIVE_FAILED", Message: message}}}
+				if child {
+					p.sessions.BroadcastChildAOPEvent(timeline, parentCall, failure)
+				} else {
+					p.sessions.BroadcastAOPEvent(timeline, failure)
+				}
 			}
 		}
+	}
+	if child {
+		// A child terminal is not the parent's terminal: converging the parent
+		// task here would end the root turn before the child reports its usage.
+		return
 	}
 	switch event.Payload.(type) {
 	case *aop.Event_TurnEnded:
@@ -292,6 +324,44 @@ func (p *AgentPool) forwardAOPFrame(agent *remoteAgent, correlationID string, ev
 	case *aop.Event_ToolResult:
 		agent.convergeOnToolResult(correlationID, event)
 	}
+}
+
+// resolveChildRoute maps one event to the parent timeline it belongs to. A
+// child announces itself through SessionStarted's structured parent session and
+// parent tool call; later events only carry the child session id, so the route
+// is read back from the archived SessionStarted row. The node, parent session
+// and spawning call are all checked; when the chain is incomplete this returns
+// false and the event keeps whatever resolution the root path can give (an
+// unverifiable link is an observation gap, not a guessed parent).
+func (p *AgentPool) resolveChildRoute(agent *remoteAgent, event *aop.Event) (aopEventRoute, bool) {
+	if agent == nil || event == nil || event.SessionId == "" {
+		return aopEventRoute{}, false
+	}
+	if started := event.GetSessionStarted(); started != nil && started.GetParentSessionId() != "" {
+		route := aopEventRoute{
+			Timeline: started.GetParentSessionId(), Origin: event.SessionId,
+			ParentToolCallID: started.GetParentToolCallId(),
+		}
+		if route.Timeline == route.Origin || route.ParentToolCallID == "" {
+			return aopEventRoute{}, false
+		}
+		if p.store != nil {
+			parent, err := p.store.GetSession(context.Background(), route.Timeline)
+			if err != nil || parent.GetSession().GetNodeId() == "" || parent.GetSession().GetNodeId() != agent.NodeID() {
+				return aopEventRoute{}, false
+			}
+		}
+		return route, true
+	}
+	if p.store == nil {
+		return aopEventRoute{}, false
+	}
+	route, ok, err := p.store.ChildSessionRoute(context.Background(), agent.NodeID(), event.SessionId)
+	if err != nil {
+		slog.Error("resolve child session route", "child_session", event.SessionId, "error", err)
+		return aopEventRoute{}, false
+	}
+	return route, ok
 }
 
 func (p *AgentPool) handleToolProgress(operationID string, value *toolpb.Progress) {
