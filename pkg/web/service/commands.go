@@ -324,10 +324,15 @@ func (s *Service) ExecuteSessionCommandResult(ctx context.Context, sessionID, li
 		if failure := taskError(res); failure != nil {
 			return nil, fmt.Errorf("%s", failure.Message)
 		}
-		if value, ok := res.(*types.CommandProtocolMessage); ok && value.GetResult() != nil {
-			return value.GetResult(), nil
+		switch value := res.(type) {
+		case *types.CommandResult:
+			return value, nil
+		case *types.CommandProtocolMessage:
+			if result := value.GetResult(); result != nil {
+				return result, nil
+			}
 		}
-		return nil, fmt.Errorf("agent returned no command result")
+		return nil, fmt.Errorf("agent returned no command result: %T", res)
 	case <-ctx.Done():
 		_ = s.agents.CancelTask(agent.NodeID(), taskID, sessionID)
 		return nil, ctx.Err()

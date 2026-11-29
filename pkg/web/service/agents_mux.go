@@ -338,11 +338,19 @@ func (p *AgentPool) resolveChildRoute(agent *remoteAgent, event *aop.Event) (aop
 		return aopEventRoute{}, false
 	}
 	if started := event.GetSessionStarted(); started != nil && started.GetParentSessionId() != "" {
+		// A continuation opened by /resume or /compact names its parent session
+		// but has no spawning tool call. It is a new durable session in its own
+		// right, not a subagent: register it so a turn can target it, and keep
+		// its events on its own timeline.
+		if started.GetParentToolCallId() == "" {
+			p.ensureContinuationSession(agent, event)
+			return aopEventRoute{}, false
+		}
 		route := aopEventRoute{
 			Timeline: started.GetParentSessionId(), Origin: event.SessionId,
 			ParentToolCallID: started.GetParentToolCallId(),
 		}
-		if route.Timeline == route.Origin || route.ParentToolCallID == "" {
+		if route.Timeline == route.Origin {
 			return aopEventRoute{}, false
 		}
 		if p.store != nil {
@@ -404,4 +412,24 @@ func (p *AgentPool) forwardPTYMessage(message *ptypb.ProtocolMessage) {
 		}
 	}
 	p.ptyMu.RUnlock()
+}
+
+// ensureContinuationSession registers a /resume or /compact continuation. Its
+// SessionStarted names the old session as parent but has no parent tool call;
+// without a record the hub would reject every turn addressed to the new id.
+func (p *AgentPool) ensureContinuationSession(agent *remoteAgent, event *aop.Event) {
+	if p == nil || p.store == nil || agent == nil || event == nil || event.GetSessionId() == "" {
+		return
+	}
+	ctx := context.Background()
+	if _, err := p.store.GetSession(ctx, event.GetSessionId()); err == nil {
+		return
+	}
+	now := timestamppb.Now()
+	_ = p.store.CreateSession(ctx, &types.SessionRecord{
+		Session:   &aop.Session{Id: event.GetSessionId(), State: managementapi.SessionStateOpen, NodeId: agent.NodeID()},
+		AgentName: agent.Name(),
+		CreatedAt: now,
+		UpdatedAt: now,
+	})
 }
