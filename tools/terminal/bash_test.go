@@ -984,3 +984,49 @@ func TestCommentOnlyForegroundHasOutputWithoutTerminalState(t *testing.T) {
 		t.Fatal("comment-only invocation invented a terminal session")
 	}
 }
+
+// A tool subprocess is where a structured declaration is made, and the only
+// invocation identity it can see is its environment. The three ids must reach
+// the shell the model actually runs in, and a direct call without an invocation
+// must not inherit a previous call's values.
+func TestExecuteCarriesInvocationIdentityIntoTheInterpreter(t *testing.T) {
+	tool := NewBashTool(t.TempDir(), 10, nil)
+	defer tool.Close()
+	args, err := json.Marshal(map[string]any{
+		"command": `printf '%s|%s|%s' "$CYBER_INVOCATION_SESSION" "$CYBER_INVOCATION_TURN" "$CYBER_INVOCATION_CALL"`,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := operation.ContextWithInvocation(context.Background(), operation.Invocation{
+		SessionID: "sess-1", TurnID: "turn-1", CallID: "call-1",
+	})
+	res, err := tool.Execute(ctx, string(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := coretool.ResultText(res); got != "sess-1|turn-1|call-1" {
+		t.Fatalf("invocation identity did not reach the interpreter: %q", got)
+	}
+
+	res, err = tool.Execute(context.Background(), string(args))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := coretool.ResultText(res); got != "||" {
+		t.Fatalf("invocation identity leaked into a later call: %q", got)
+	}
+}
+
+// An explicit per-call option is the caller's own value and must win; the
+// helper must not add keys when the invocation has none.
+func TestInvocationToolEnvRespectsExplicitOverrides(t *testing.T) {
+	inv := operation.Invocation{SessionID: "s", TurnID: "t", CallID: "c"}
+	merged := invocationToolEnv(inv, map[string]string{InvocationEnvCall: "explicit"})
+	if merged[InvocationEnvSession] != "s" || merged[InvocationEnvTurn] != "t" || merged[InvocationEnvCall] != "explicit" {
+		t.Fatalf("merged invocation env = %v", merged)
+	}
+	if got := invocationToolEnv(operation.Invocation{}, nil); got != nil {
+		t.Fatalf("empty invocation produced env: %v", got)
+	}
+}

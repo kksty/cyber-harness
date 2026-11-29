@@ -362,7 +362,8 @@ func (t *BashTool) start(ctx context.Context, command string, options Options) (
 	if len(script.Stmts) == 0 {
 		return nil, fmt.Errorf("empty command")
 	}
-	env := t.runEnv(mergeToolEnv(operation.ToolEnvFromContext(ctx), options.Env))
+	env := t.runEnv(mergeToolEnv(operation.ToolEnvFromContext(ctx),
+		invocationToolEnv(operation.InvocationFromContext(ctx), options.Env)))
 	if options.interactive {
 		if argv, ok := t.literalExternal(script); ok {
 			execution := coretool.NewExecution(t.tasks, command, argv[1:], workDir, env)
@@ -521,6 +522,44 @@ func contains(values []string, want string) bool {
 		}
 	}
 	return false
+}
+
+// InvocationEnvSession / Turn / Call are the environment names a tool
+// subprocess reads to learn which invocation it belongs to. The control plane
+// attaches its own per-turn environment through ContextWithToolEnv; the call
+// identity is added here, at the tool boundary, because only this layer knows
+// operation.InvocationFromContext. A control plane's structured entry point is a
+// subprocess, so without these three values it can only prove which run spoke,
+// not which session/turn/call.
+const (
+	InvocationEnvSession = "CYBER_INVOCATION_SESSION"
+	InvocationEnvTurn    = "CYBER_INVOCATION_TURN"
+	InvocationEnvCall    = "CYBER_INVOCATION_CALL"
+)
+
+// invocationToolEnv adds the current call's correlation ids. Explicit per-call
+// options win over them, and a direct call with no invocation adds nothing: a
+// missing id must read as "not set", never as an empty string.
+func invocationToolEnv(inv operation.Invocation, overrides map[string]string) map[string]string {
+	if inv.SessionID == "" && inv.TurnID == "" && inv.CallID == "" {
+		return overrides
+	}
+	merged := make(map[string]string, len(overrides)+3)
+	if inv.SessionID != "" {
+		merged[InvocationEnvSession] = inv.SessionID
+	}
+	if inv.TurnID != "" {
+		merged[InvocationEnvTurn] = inv.TurnID
+	}
+	if inv.CallID != "" {
+		merged[InvocationEnvCall] = inv.CallID
+	}
+	// Explicit per-call options are the caller's own value; the invocation ids
+	// are a default, not an override.
+	for key, value := range overrides {
+		merged[key] = value
+	}
+	return merged
 }
 
 // mergeToolEnv layers the per-turn tool environment beneath explicit
