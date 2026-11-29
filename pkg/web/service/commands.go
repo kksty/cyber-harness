@@ -224,7 +224,8 @@ func (s *Service) ExecuteSessionCommand(sessionID, line string) (string, error) 
 	if line == "" {
 		return "", fmt.Errorf("command line is required")
 	}
-	if _, err := s.store.GetSession(context.Background(), sessionID); err != nil {
+	session, err := s.store.GetSession(context.Background(), sessionID)
+	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			return "", fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 		}
@@ -256,7 +257,7 @@ func (s *Service) ExecuteSessionCommand(sessionID, line string) (string, error) 
 	}
 	taskID := generateID()
 	s.registerSessionTask(taskID, sessionID)
-	resultCh, err := s.agents.DispatchCommand(agent.NodeID(), taskID, &types.CommandRequest{SessionId: sessionID, Line: line})
+	resultCh, err := s.agents.DispatchCommand(agent.NodeID(), taskID, &types.CommandRequest{SessionId: sessionID, Line: line}, sessionRecordWorkDir(session))
 	if err != nil {
 		s.finishSessionTask(taskID)
 		return "", err
@@ -286,4 +287,18 @@ func (s *Service) ExecuteSessionCommand(sessionID, line string) (string, error) 
 		}
 	}()
 	return taskID, nil
+}
+
+// sessionRecordWorkDir reads the workspace persisted on a session record. A
+// command carries no workspace field, so a restarted hub uses this to re-open
+// the session with the workspace it was created for.
+func sessionRecordWorkDir(session *types.SessionRecord) string {
+	if session == nil || session.GetExtensions() == nil {
+		return ""
+	}
+	section := session.GetExtensions()["saker"]
+	if section == nil {
+		return ""
+	}
+	return strings.TrimSpace(section.GetFields()["work_dir"].GetStringValue())
 }

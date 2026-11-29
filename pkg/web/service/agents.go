@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -19,6 +20,7 @@ import (
 	types "github.com/chainreactors/cyber/core/types"
 	"github.com/gorilla/websocket"
 	protobuf "google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -379,7 +381,7 @@ func (p *AgentPool) DispatchCancelTurn(nodeID, requestID string, request *aop.Ca
 // ensureSessionOpen optimistically marks sessionID open on the node and sends
 // the OpenSessionRequest once. Used by DispatchRun/DispatchCommand, which can
 // arrive on a session the hub never explicitly opened.
-func (p *AgentPool) ensureSessionOpen(a *remoteAgent, sessionID string) error {
+func (p *AgentPool) ensureSessionOpen(a *remoteAgent, sessionID, workDir string) error {
 	a.mu.Lock()
 	_, opened := a.openSessions[sessionID]
 	if !opened {
@@ -390,9 +392,11 @@ func (p *AgentPool) ensureSessionOpen(a *remoteAgent, sessionID string) error {
 		return nil
 	}
 	requestID := "open:" + sessionID
-	if err := p.sendAgentMessage(a.NodeID(), requestID, "", &aop.ProtocolMessage{Message: &aop.ProtocolMessage_OpenSessionRequest{OpenSessionRequest: &aop.OpenSessionRequest{
-		SessionId: sessionID, NodeId: a.NodeID(),
-	}}}); err != nil {
+	open := &aop.OpenSessionRequest{SessionId: sessionID, NodeId: a.NodeID()}
+	if extension := sessionWorkDirExtension(workDir); extension != nil {
+		open.Extensions = []*anypb.Any{extension}
+	}
+	if err := p.sendAgentMessage(a.NodeID(), requestID, "", &aop.ProtocolMessage{Message: &aop.ProtocolMessage_OpenSessionRequest{OpenSessionRequest: open}}); err != nil {
 		a.mu.Lock()
 		delete(a.openSessions, sessionID)
 		a.mu.Unlock()
@@ -410,14 +414,14 @@ func (p *AgentPool) DispatchRun(nodeID string, request *aop.RunTurnRequest) (<-c
 		return nil, fmt.Errorf("run request with input and turn_id is required")
 	}
 	if request.SessionId != "" {
-		if err := p.ensureSessionOpen(a, request.SessionId); err != nil {
+		if err := p.ensureSessionOpen(a, request.SessionId, runTurnWorkDir(request)); err != nil {
 			return nil, err
 		}
 	}
 	return p.dispatchMessage(nodeID, request.TurnId, &aop.ProtocolMessage{Message: &aop.ProtocolMessage_RunTurnRequest{RunTurnRequest: request}})
 }
 
-func (p *AgentPool) DispatchCommand(nodeID, taskID string, command *types.CommandRequest) (<-chan protobuf.Message, error) {
+func (p *AgentPool) DispatchCommand(nodeID, taskID string, command *types.CommandRequest, workDir string) (<-chan protobuf.Message, error) {
 	if command == nil || taskID == "" {
 		return nil, fmt.Errorf("command and operation id are required")
 	}
@@ -426,7 +430,7 @@ func (p *AgentPool) DispatchCommand(nodeID, taskID string, command *types.Comman
 		return nil, fmt.Errorf("node %s not connected", nodeID)
 	}
 	if command.SessionId != "" {
-		if err := p.ensureSessionOpen(a, command.SessionId); err != nil {
+		if err := p.ensureSessionOpen(a, command.SessionId, workDir); err != nil {
 			return nil, err
 		}
 	}
@@ -689,4 +693,38 @@ func (p *AgentPool) Close(ctx context.Context) error {
 	case <-ctx.Done():
 		return errors.Join(extension.ErrCloseIncomplete, ctx.Err())
 	}
+}
+
+// sessionWorkDirExtension carries the workspace on a re-open. It is the same
+// JSON-in-Any shape the opening request uses, so the agent-side session reader
+// applies it without a second protocol.
+func sessionWorkDirExtension(dir string) *anypb.Any {
+	dir = strings.TrimSpace(dir)
+	if dir == "" {
+		return nil
+	}
+	payload, err := json.Marshal(struct {
+		WorkDir string `json:"work_dir"`
+	}{WorkDir: dir})
+	if err != nil {
+		return nil
+	}
+	return &anypb.Any{TypeUrl: "type.googleapis.com/saker.WorkDir", Value: payload}
+}
+
+// runTurnWorkDir reads the workspace extension from a run request, so the
+// optimistic re-open already carries it.
+func runTurnWorkDir(request *aop.RunTurnRequest) string {
+	for _, extension := range request.GetExtensions() {
+		if extension.GetTypeUrl() != "type.googleapis.com/saker.WorkDir" {
+			continue
+		}
+		var value struct {
+			WorkDir string `json:"work_dir"`
+		}
+		if json.Unmarshal(extension.GetValue(), &value) == nil {
+			return strings.TrimSpace(value.WorkDir)
+		}
+	}
+	return ""
 }

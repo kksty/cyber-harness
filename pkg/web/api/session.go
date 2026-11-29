@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -14,6 +15,7 @@ import (
 	types "github.com/chainreactors/cyber/core/types"
 	scanpb "github.com/chainreactors/cyber/pkg/web/scan"
 	"google.golang.org/protobuf/proto"
+	"google.golang.org/protobuf/types/known/structpb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
 
@@ -223,6 +225,12 @@ func (s *Sessions) OpenSession(ctx context.Context, requestID string, request *a
 			return finish(rejectedOpen("ALREADY_EXISTS", "session is bound to another node"))
 		}
 		created = existing
+		if dir := openSessionWorkDir(request); dir != "" {
+			setSessionWorkDir(created, dir)
+			if err := s.store.UpdateSession(ctx, created); err != nil {
+				return nil, fmt.Errorf("update session workspace: %w", err)
+			}
+		}
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return nil, fmt.Errorf("get session: %w", err)
 	} else {
@@ -232,6 +240,14 @@ func (s *Sessions) OpenSession(ctx context.Context, requestID string, request *a
 			AgentName: agentName,
 			CreatedAt: now,
 			UpdatedAt: now,
+		}
+		// The workspace is attached to the open request; keep it on the record so
+		// a restarted host can re-open the session with the same workspace before
+		// dispatching a command (commands carry no workspace field of their own).
+		if dir := openSessionWorkDir(request); dir != "" {
+			created.Extensions = map[string]*structpb.Struct{"saker": {Fields: map[string]*structpb.Value{
+				"work_dir": structpb.NewStringValue(dir),
+			}}}
 		}
 		if err := s.store.CreateSession(ctx, created); err != nil {
 			return nil, fmt.Errorf("create session: %w", err)
@@ -824,4 +840,40 @@ func rejectedDelete(request *types.DeleteSessionRequest, code, message string) *
 		response.RequestId = request.RequestId
 	}
 	return response
+}
+
+// openSessionWorkDir reads the saker.WorkDir extension from an open request.
+// It is JSON-in-Any, the same wire shape the agent-side session reader uses.
+func openSessionWorkDir(request *aop.OpenSessionRequest) string {
+	for _, extension := range request.GetExtensions() {
+		if extension.GetTypeUrl() != "type.googleapis.com/saker.WorkDir" {
+			continue
+		}
+		var value struct {
+			WorkDir string `json:"work_dir"`
+		}
+		if json.Unmarshal(extension.GetValue(), &value) == nil {
+			return strings.TrimSpace(value.WorkDir)
+		}
+	}
+	return ""
+}
+
+// setSessionWorkDir stores the workspace without disturbing other extensions.
+func setSessionWorkDir(record *types.SessionRecord, dir string) {
+	if record == nil || strings.TrimSpace(dir) == "" {
+		return
+	}
+	if record.Extensions == nil {
+		record.Extensions = map[string]*structpb.Struct{}
+	}
+	section := record.Extensions["saker"]
+	if section == nil {
+		section = &structpb.Struct{}
+		record.Extensions["saker"] = section
+	}
+	if section.Fields == nil {
+		section.Fields = map[string]*structpb.Value{}
+	}
+	section.Fields["work_dir"] = structpb.NewStringValue(dir)
 }
