@@ -40,14 +40,14 @@ func consoleBindings(runtime *Runtime, sessions *agentsession.Runtime) *api.Bind
 			return ""
 		}
 		root.AddCommand(&cobra.Command{Use: "pending", Short: "List pending tool reviews", Args: cobra.NoArgs, RunE: func(*cobra.Command, []string) error {
-			for _, review := range sessionReviews(runtime, sessions, sessionID()) {
+			for _, review := range sessionReviews(runtime, sessionTreeOf(sessions), sessionID()) {
 				fmt.Fprintf(view.Out, "%s  %s  %s\nSession: %s  Directory: %s\n%s\nArguments: %s\n", review.Operation.OperationId, review.Call.Name, review.ExpiresAt.AsTime().Format("15:04:05"), review.SessionId, review.Call.WorkingDirectory, review.Decision.Reason, review.Call.GetArguments().GetData())
 			}
 			return nil
 		}})
 		for _, verb := range []string{"approve", "reject"} {
 			root.AddCommand(&cobra.Command{Use: verb + " <operation-id>", Short: verb + " a pending tool invocation", Args: cobra.ExactArgs(1), RunE: func(cmd *cobra.Command, args []string) error {
-				owner := reviewSession(runtime, sessions, sessionID(), args[0])
+				owner := reviewSession(runtime, sessionTreeOf(sessions), sessionID(), args[0])
 				if owner == "" {
 					return fmt.Errorf("pending review not found in this session")
 				}

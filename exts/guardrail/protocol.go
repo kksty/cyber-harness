@@ -38,7 +38,7 @@ func protocolHandler(runtime *Runtime, sessions *agentsession.Runtime) aop.Names
 			if bound := operation.InvocationFromContext(ctx).SessionID; bound != "" && bound != pending.SessionId {
 				return reply(aop.NewProtocolError("GUARDRAIL_DENIED", "session scope mismatch"))
 			}
-			return reply(&ProtocolMessage{Message: &ProtocolMessage_PendingResult{PendingResult: &PendingResponse{Reviews: sessionReviews(runtime, sessions, pending.SessionId)}}})
+			return reply(&ProtocolMessage{Message: &ProtocolMessage_PendingResult{PendingResult: &PendingResponse{Reviews: sessionReviews(runtime, sessionTreeOf(sessions), pending.SessionId)}}})
 		}
 		if resolve := value.GetResolve(); resolve != nil {
 			if resolve.OperationId == "" {
@@ -50,7 +50,7 @@ func protocolHandler(runtime *Runtime, sessions *agentsession.Runtime) aop.Names
 			if invocation.SessionID != "" && invocation.SessionID != resolve.SessionId {
 				return reply(aop.NewProtocolError("GUARDRAIL_DENIED", "session scope mismatch"))
 			}
-			invocation.SessionID = reviewSession(runtime, sessions, resolve.SessionId, resolve.OperationId)
+			invocation.SessionID = reviewSession(runtime, sessionTreeOf(sessions), resolve.SessionId, resolve.OperationId)
 			if invocation.SessionID == "" {
 				return reply(aop.NewProtocolError("GUARDRAIL_DENIED", "pending review not found in this session"))
 			}
@@ -64,10 +64,33 @@ func protocolHandler(runtime *Runtime, sessions *agentsession.Runtime) aop.Names
 	}
 }
 
-func sessionReviews(runtime *Runtime, sessions *agentsession.Runtime, root string) []*Review {
+// sessionTree is the part of agent/session.Runtime the guardrail scope needs:
+// the live physical session ids of a logical session tree. It is an interface so
+// the root → child composition can be tested without an installation; the
+// concrete *agentsession.Runtime satisfies it.
+type sessionTree interface {
+	SessionIDs(root string) []string
+}
+
+// sessionTreeOf turns the optional session runtime into a nil interface when it
+// is absent. Passing a typed nil pointer would make `sessions != nil` true and
+// panic on the first method call; the console path legitimately has no runtime.
+func sessionTreeOf(runtime *agentsession.Runtime) sessionTree {
+	if runtime == nil {
+		return nil
+	}
+	return runtime
+}
+
+func sessionReviews(runtime *Runtime, sessions sessionTree, root string) []*Review {
 	ids := []string{root}
 	if sessions != nil {
-		ids = sessions.SessionIDs(root)
+		// SessionIDs returns the physical root plus its live descendants. When it
+		// has no record yet (a direct caller with a not-yet-registered root), keep
+		// the literal selector rather than silently listing nothing.
+		if scoped := sessions.SessionIDs(root); len(scoped) > 0 {
+			ids = scoped
+		}
 	}
 	var reviews []*Review
 	for _, id := range ids {
@@ -76,7 +99,7 @@ func sessionReviews(runtime *Runtime, sessions *agentsession.Runtime, root strin
 	return reviews
 }
 
-func reviewSession(runtime *Runtime, sessions *agentsession.Runtime, root, operationID string) string {
+func reviewSession(runtime *Runtime, sessions sessionTree, root, operationID string) string {
 	for _, review := range sessionReviews(runtime, sessions, root) {
 		if review.Operation.GetOperationId() == operationID {
 			return review.SessionId
