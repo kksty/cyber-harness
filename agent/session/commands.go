@@ -118,7 +118,10 @@ func builtinCommands() []Command {
 				return nil, err
 			}
 			line := coretool.JoinCommandLine("/resume", args)
-			outcome := commandText(line, CommandPresentationPlain, fmt.Sprintf("已恢复 %d 条消息：%s", count, target))
+			// The rotated session id is part of the result: an AOP caller holds
+			// no in-process Session handle, so this text is how it learns which
+			// continuation to watch and to run the resumed turn on.
+			outcome := commandText(line, CommandPresentationPlain, fmt.Sprintf("已恢复 %d 条消息：%s（session=%s）", count, target, s.ID()))
 			if next := s.currentState(); next != nil {
 				next.emitCommandResult(outcome.result)
 			}
