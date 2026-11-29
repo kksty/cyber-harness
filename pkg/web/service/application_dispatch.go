@@ -200,7 +200,7 @@ func (s *Service) serveApplication(connection *aopconn.Connection, registerNames
 		return nil
 	}
 
-	handleCommand := func(_ context.Context, envelope *aop.Envelope, message protobuf.Message, _ aop.SendFunc) error {
+	handleCommand := func(ctx context.Context, envelope *aop.Envelope, message protobuf.Message, _ aop.SendFunc) error {
 		value, ok := message.(*types.CommandProtocolMessage)
 		if !ok {
 			return fmt.Errorf("unexpected application command message %T", message)
@@ -213,12 +213,12 @@ func (s *Service) serveApplication(connection *aopconn.Connection, registerNames
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			operationID, err := s.ExecuteSessionCommand(request.SessionId, request.Line)
+			result, err := s.ExecuteSessionCommandResult(ctx, request.SessionId, request.Line)
 			if err != nil {
 				fail(envelope.Id, "COMMAND_FAILED", err)
 				return
 			}
-			_ = send(envelope.Id, "", &types.CommandProtocolMessage{Message: &types.CommandProtocolMessage_Receipt{Receipt: &types.CommandReceipt{OperationId: operationID, SessionId: request.SessionId, State: "running"}}})
+			_ = send(envelope.Id, "", &types.CommandProtocolMessage{Message: &types.CommandProtocolMessage_Result{Result: result}})
 		}()
 		return nil
 	}

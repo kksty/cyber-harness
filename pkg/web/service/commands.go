@@ -289,6 +289,51 @@ func (s *Service) ExecuteSessionCommand(sessionID, line string) (string, error) 
 	return taskID, nil
 }
 
+// ExecuteSessionCommandResult dispatches one command and waits for the agent's
+// result instead of only receipting it. The AOP application endpoint uses this:
+// a command caller has no web session stream to observe, and a rotating command
+// (/resume, /compact) names its continuation only in that result.
+func (s *Service) ExecuteSessionCommandResult(ctx context.Context, sessionID, line string) (*types.CommandResult, error) {
+	line = strings.TrimSpace(line)
+	if line == "" {
+		return nil, fmt.Errorf("command line is required")
+	}
+	session, err := s.store.GetSession(ctx, sessionID)
+	if err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
+		return nil, err
+	}
+	agent := s.sessionAgent(sessionID)
+	if agent == nil {
+		return nil, fmt.Errorf("agent is not connected")
+	}
+	taskID := generateID()
+	s.registerSessionTask(taskID, sessionID)
+	defer s.finishSessionTask(taskID)
+	resultCh, err := s.agents.DispatchCommand(agent.NodeID(), taskID, &types.CommandRequest{SessionId: sessionID, Line: line}, sessionRecordWorkDir(session))
+	if err != nil {
+		return nil, err
+	}
+	select {
+	case res, ok := <-resultCh:
+		if !ok {
+			return nil, fmt.Errorf("agent disconnected before the command result")
+		}
+		if failure := taskError(res); failure != nil {
+			return nil, fmt.Errorf("%s", failure.Message)
+		}
+		if value, ok := res.(*types.CommandProtocolMessage); ok && value.GetResult() != nil {
+			return value.GetResult(), nil
+		}
+		return nil, fmt.Errorf("agent returned no command result")
+	case <-ctx.Done():
+		_ = s.agents.CancelTask(agent.NodeID(), taskID, sessionID)
+		return nil, ctx.Err()
+	}
+}
+
 // sessionRecordWorkDir reads the workspace persisted on a session record. A
 // command carries no workspace field, so a restarted hub uses this to re-open
 // the session with the workspace it was created for.
