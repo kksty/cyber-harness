@@ -2,10 +2,12 @@ package session
 
 import (
 	"context"
+	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/chainreactors/cyber/agent"
+	"github.com/chainreactors/cyber/aop"
 	"github.com/chainreactors/cyber/core/types"
 )
 
@@ -126,13 +128,20 @@ func TestCommandCatalogPreservesExposureWithoutLoad(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got := owner.Runtime().CommandSpecs(true); len(got) != 3 {
+	if got := owner.Runtime().CommandSpecs(true); len(got) != 4 {
 		t.Fatalf("remote command surface changed: %v", got)
 	}
+	resume := false
 	for _, value := range owner.Runtime().CommandSpecs(true) {
 		if value.Name == "/eval" || value.Name == "/loop" || value.Name == "/help" {
 			t.Fatalf("local catalog entry exposed remotely: %s", value.Name)
 		}
+		if value.Name == "/resume" {
+			resume = true
+		}
+	}
+	if !resume {
+		t.Fatal("/resume is not exposed to remote sessions")
 	}
 }
 
@@ -175,5 +184,49 @@ func TestEvalRoundsCommandSetsSessionPacing(t *testing.T) {
 	}
 	if state.evalRounds != "" {
 		t.Fatalf("evalRounds = %q, want it cleared by auto", state.evalRounds)
+	}
+}
+
+// /resume is available to remote sessions but may only read a history file
+// inside the session's own workspace: the session's file tools already see that
+// directory, and nothing here should widen it to another project's files.
+func TestResumeCommandIsWorkspaceScoped(t *testing.T) {
+	workspace := t.TempDir()
+	outside := t.TempDir()
+	history := func(dir string) string {
+		path := filepath.Join(dir, "history.jsonl")
+		writeSessionEvents(t, path, []*aop.Event{
+			sessionTestEvent("root", &aop.Event{Payload: &aop.Event_SessionStarted{SessionStarted: &aop.SessionStarted{Model: "fixture-model"}}}),
+			sessionTestEvent("root", &aop.Event{Payload: &aop.Event_Message{Message: &aop.Message{Id: "m-1", Role: "user", Content: []*aop.Content{aop.Text("old user")}}}}),
+			sessionTestEvent("root", &aop.Event{Payload: &aop.Event_Message{Message: &aop.Message{Id: "m-2", Role: "assistant", Content: []*aop.Content{aop.Text("old assistant")}}}}),
+		})
+		return path
+	}
+	insidePath := history(workspace)
+	outsidePath := history(outside)
+
+	owner, err := newUnitResource(t, nil, Config{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := owner.Start(t.Context(), t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = owner.Close(context.Background()) })
+	session, err := owner.Runtime().OpenSession(t.Context(), SessionOptions{ID: "resume-cmd", WorkDir: workspace})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := session.Command(t.Context(), "/resume "+outsidePath); err == nil || !strings.Contains(err.Error(), "工作目录") {
+		t.Fatalf("absolute outside path = %v", err)
+	}
+	if _, err := session.Command(t.Context(), "/resume ../"+filepath.Base(outside)+"/history.jsonl"); err == nil || !strings.Contains(err.Error(), "工作目录") {
+		t.Fatalf("relative escape = %v", err)
+	}
+	if _, err := session.Command(t.Context(), "/resume "+filepath.Base(insidePath)); err != nil {
+		t.Fatalf("workspace path = %v", err)
+	}
+	if text := persistenceMessagesText(session.MessagesSnapshot()); !strings.Contains(text, "old user") || !strings.Contains(text, "old assistant") {
+		t.Fatalf("resumed context = %q", text)
 	}
 }
