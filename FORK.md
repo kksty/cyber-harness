@@ -3,6 +3,8 @@
 Saker uses the Hub and scan node from the `saker/fixes` branch of
 [kksty/cyber-harness](https://github.com/kksty/cyber-harness). Upstream lives at
 [chainreactors/cyber-harness](https://github.com/chainreactors/cyber-harness).
+Saker's trace-collaboration architecture uses the `saker/swarm` branch of the
+same fork instead; see below.
 
 ## Remotes and branches
 
@@ -11,6 +13,7 @@ Saker uses the Hub and scan node from the `saker/fixes` branch of
 | `upstream` | `master` | Upstream source |
 | `origin` | `master` | Merge base of the fork, published |
 | `origin` | `saker/fixes` | Maintained Saker fork |
+| `origin` | `saker/swarm` | Harness for Saker's trace-collaboration architecture; independent of `saker/fixes` |
 
 `master` is not a mirror of upstream: it carries the fork's patches (see
 [Local patches](#local-patches)), merged through `chore/harness-sync`, and
@@ -18,6 +21,16 @@ Saker uses the Hub and scan node from the `saker/fixes` branch of
 `upstream/master` by the commits not merged yet, so compare both sides before
 assuming either one is current. The maintained fork uses merge commits and
 fast-forward updates.
+
+`saker/swarm` starts from the `saker/fixes` snapshot at `1836a0c1`, which is
+`upstream/master` plus the Saker integration patches (work dir, tool env, run
+goal, subagent archiving, `/resume`). None of those belongs to a Saker
+application architecture. From there the branch evolves on its own: upstream
+changes are merged from `upstream/master` directly, shared patches are
+cherry-picked by commit when needed, and `saker/fixes` is never merged. A patch
+that exists only on `saker/swarm` is recorded under
+[Local patches](#local-patches) with the same cause, regression test and
+rollback notes.
 
 ## Sync upstream
 
