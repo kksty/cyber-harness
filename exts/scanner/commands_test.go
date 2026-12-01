@@ -46,11 +46,18 @@ type scannerInstallation struct {
 
 func installScanner(t *testing.T, directory string, config Config, extra ...extension.Extension) scannerInstallation {
 	t.Helper()
+	return installScannerExtensions(t, directory, New(config, directory), extra...)
+}
+
+// installScannerExtensions loads one profile around the given scanner
+// extension, so both constructors install through the same wiring.
+func installScannerExtensions(t *testing.T, directory string, scanner extension.Extension, extra ...extension.Extension) scannerInstallation {
+	t.Helper()
 	values, err := harness.BaseExtensions(harness.BaseConfig{Directory: directory, Provider: provider.StartupConfig{Mode: provider.StartupDisabled}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	values = append(values, loopext.New(agent.StandardLoop{}), subagentext.New(), New(config, directory), protonext.New(protonext.Config{Directory: directory}), searchext.New(searchext.Options{}))
+	values = append(values, loopext.New(agent.StandardLoop{}), subagentext.New(), scanner, protonext.New(protonext.Config{Directory: directory}), searchext.New(searchext.Options{}))
 	values = append(values, extra...)
 	var installed scannerInstallation
 	values = append(values, extension.Func{LoadFunc: func(scope *extension.Scope) error {

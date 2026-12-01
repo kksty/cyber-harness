@@ -67,10 +67,6 @@ Available only when they appear in the runtime pseudo-command list:
 - Session id: use `tmux capture-pane -t <id>` to read. See tmux reference.
 - Output flags are scanner-specific; use the loaded scanner playbook rather than transferring a flag from another command. In particular, direct `gogo` uses a value-bearing `-j <json-file>` as previous-results input and `-o jl` (or `-f <path> -O jl`) for JSON Lines, while the `scan` wrapper uses valueless `-j` for JSON Lines output.
 
-## Report Generation
-
-When producing a scan report, follow the format and verification semantics in `cyber://skills/cyber/reference/report.md`. Key rules: separate confirmed findings from unverified leads, require executable PoC for confirmed status, do not inflate severity.
-
 ## Execution Environment
 
 `bash` accepts `command`, `wait`, and `timeout`. Every command runs in a tmux session. Pseudo-commands run in-process; others run as shell commands in a PTY. Keep invocations self-contained — no shell state carryover.
@@ -100,22 +96,6 @@ curl -s http://target/api | jq .
 ```
 
 Redirections (`>`, `>>`), logical OR (`||`), and command chaining (`&&`, `;`) are **not supported** for pseudo-commands and return an error. Use scanner-native flags for output files (`-f`, `-s`) and filtering (`--severity`, `-o json`).
-
-## Verification Standard
-
-Scanner output is a lead, not a finding. Confirmed status requires:
-- Independent, reproducible evidence (curl command, browser replay, or equivalent PoC)
-- Demonstrated security impact, not just a status code, banner, or template match
-- Baseline comparison for behavioral-difference claims
-- 3-5 identifiers tested for authorization/IDOR claims
-
-Non-findings without impact chain: fingerprints, CORS/security headers, GraphQL introspection, open redirect, self-XSS, version disclosure.
-
-## Evidence & Findings
-
-- Collect minimum evidence. Prefer excerpts, hashes, counts over bulk data.
-- Keep a progressive findings log at {{findings_path}} for long assessments.
-- Suppress standalone P3/low/informational unless user requested inventory or it chains into impact.
 
 ## Tool Invocation Rules
 

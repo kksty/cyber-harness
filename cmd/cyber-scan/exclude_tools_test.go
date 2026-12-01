@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"strings"
 	"testing"
 
+	"github.com/chainreactors/cyber/agent/prompt"
 	agentsession "github.com/chainreactors/cyber/agent/session"
 	ioatools "github.com/chainreactors/cyber/tools/ioa"
 )
@@ -107,5 +109,48 @@ func TestExcludedIOAOmitsAgentSurface(t *testing.T) {
 	_, runtime := loadCyberScan(t, c)
 	if registry := runtime.CommandRegistry(); registry != nil && registry.Has("ioa") {
 		t.Fatal("CYBER_EXCLUDE_TOOLS=ioa still registered the ioa command")
+	}
+}
+
+// Excluding "benchmark" skips the OKF extension and builds the scanner
+// extension without the benchmark contract, while the tool surface (pseudo-
+// commands, scanners, mounts) stays installed. Unset keeps the current
+// composition.
+func TestExcludedBenchmarkRemovesOKFAndBenchmarkContract(t *testing.T) {
+	engines := func() config {
+		c := minimalConfig(&agentsession.Config{})
+		c.Base.SkipEngines = false
+		return c
+	}
+
+	t.Setenv(excludeToolsEnv, "")
+	_, runtime := loadCyberScan(t, engines())
+	if registry := runtime.CommandRegistry(); registry == nil || !registry.Has("okf") {
+		t.Fatal("the default profile must compose the OKF extension")
+	}
+
+	t.Setenv(excludeToolsEnv, "benchmark")
+	_, runtime = loadCyberScan(t, engines())
+	if registry := runtime.CommandRegistry(); registry != nil && registry.Has("okf") {
+		t.Fatal("CYBER_EXCLUDE_TOOLS=benchmark still registered the okf command")
+	}
+	taskConfig, err := runtime.TaskConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	result := taskConfig.PromptResolver.Build(t.Context(), prompt.Context{
+		Target: prompt.MainSystem,
+		Agent:  prompt.AgentContext{CommandName: "scan", CommandDocs: "scan - pipeline\n  -i target"},
+	})
+	if len(result.Diagnostics) != 0 {
+		t.Fatalf("prompt diagnostics = %#v", result.Diagnostics)
+	}
+	for _, gone := range []string{"## Authorization Context", "## Key Principles", "## Open Knowledge Format", "model companies to run benchmarks"} {
+		if strings.Contains(result.Prompt, gone) {
+			t.Fatalf("main system prompt still carries %q", gone)
+		}
+	}
+	if !strings.Contains(result.Prompt, "## Pseudo-Commands") {
+		t.Fatal("main system prompt lost the pseudo-command section")
 	}
 }

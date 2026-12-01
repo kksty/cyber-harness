@@ -10,10 +10,45 @@ import (
 	"github.com/chainreactors/cyber/tools/scan"
 )
 
-// cyberPromptContribution owns the cybersecurity identity and policy sections
-// of the cyber-scan distribution. On the main system prompt it replaces the
+// scannerToolsPromptContribution owns the tool-facing prompt sections that
+// every distribution installs: the pseudo-command reference on the main
+// system prompt, and the scanner worker document (identity, environment,
+// tools, commands, skills, loaded skills, constraints) on scanner targets.
+func scannerToolsPromptContribution() prompt.Contribution {
+	return prompt.Contribution{
+		Name:    "scanner.commands",
+		Targets: []prompt.Target{prompt.MainSystem, scan.ScannerSystemTarget},
+		Apply: func(_ context.Context, document *prompt.Document, input prompt.Context) error {
+			if input.Target == prompt.MainSystem {
+				return document.After(prompt.SectionTools, prompt.SectionCommands, renderCommands)
+			}
+			sections := []struct {
+				id     string
+				render prompt.Renderer
+			}{
+				{prompt.SectionIdentity, renderCyberIdentity},
+				{prompt.SectionEnvironment, promptext.RenderEnvironment},
+				{prompt.SectionTools, promptext.RenderTools},
+				{prompt.SectionCommands, renderCommands},
+				{prompt.SectionSkills, promptext.RenderSkills},
+				{prompt.SectionLoadedSkills, promptext.RenderLoadedSkills},
+				{prompt.SectionConstraints, renderScannerConstraints},
+			}
+			for _, section := range sections {
+				if err := document.Add(section.id, section.render); err != nil {
+					return err
+				}
+			}
+			return nil
+		},
+	}
+}
+
+// cyberPromptContribution owns the benchmark identity and policy sections of
+// the cyber-scan distribution. On the main system prompt it replaces the
 // neutral skeleton's identity and inserts its sections next to the neutral
-// ones; scanner worker targets have no skeleton, so all sections are added.
+// ones; on scanner worker targets it positions its sections between the tool
+// sections added by scannerToolsPromptContribution.
 func cyberPromptContribution() prompt.Contribution {
 	return prompt.Contribution{
 		Name:    "scanner.cyber",
@@ -26,34 +61,12 @@ func cyberPromptContribution() prompt.Contribution {
 				if err := document.After(prompt.SectionIdentity, prompt.SectionAuthorization, prompt.Static(authorizationPrompt)); err != nil {
 					return err
 				}
-				if err := document.After(prompt.SectionTools, prompt.SectionCommands, renderCommands); err != nil {
-					return err
-				}
-				if err := document.After(prompt.SectionLoadedSkills, prompt.SectionPrinciples, prompt.Static(principlesPrompt)); err != nil {
-					return err
-				}
-				return document.After(prompt.SectionPrinciples, prompt.SectionConstraints, renderScannerConstraints)
+				return document.After(prompt.SectionLoadedSkills, prompt.SectionPrinciples, prompt.Static(principlesPrompt))
 			}
-			sections := []struct {
-				id     string
-				render prompt.Renderer
-			}{
-				{prompt.SectionIdentity, renderCyberIdentity},
-				{prompt.SectionAuthorization, prompt.Static(authorizationPrompt)},
-				{prompt.SectionEnvironment, promptext.RenderEnvironment},
-				{prompt.SectionTools, promptext.RenderTools},
-				{prompt.SectionCommands, renderCommands},
-				{prompt.SectionSkills, promptext.RenderSkills},
-				{prompt.SectionLoadedSkills, promptext.RenderLoadedSkills},
-				{prompt.SectionPrinciples, prompt.Static(principlesPrompt)},
-				{prompt.SectionConstraints, renderScannerConstraints},
+			if err := document.After(prompt.SectionIdentity, prompt.SectionAuthorization, prompt.Static(authorizationPrompt)); err != nil {
+				return err
 			}
-			for _, section := range sections {
-				if err := document.Add(section.id, section.render); err != nil {
-					return err
-				}
-			}
-			return nil
+			return document.After(prompt.SectionLoadedSkills, prompt.SectionPrinciples, prompt.Static(principlesPrompt))
 		},
 	}
 }

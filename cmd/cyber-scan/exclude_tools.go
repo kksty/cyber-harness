@@ -17,10 +17,21 @@ import (
 // unset means "exclude nothing", which is the historical behavior: no host that
 // has not asked for this gets a different tool surface.
 //
-// Recognized names: "subagent" (the native delegation tool) and "ioa" (the IOA
-// collaboration surface: client commands, prompt section and console bindings).
-// "ioa" never removes an IOA server: hosts that run one (the Web host) keep their
-// message transport.
+// Recognized names: "subagent" (the native delegation tool), "ioa" (the IOA
+// collaboration surface: client commands, prompt section and console bindings)
+// and "benchmark" (the benchmark role contract). "ioa" never removes an IOA
+// server: hosts that run one (the Web host) keep their message transport.
+// "benchmark" removes the benchmark role contract from the scan node: the
+// scanner extension is built by NewTools, which registers the tool prompt
+// contribution and the tools-only cyber skill instead of the benchmark
+// identity, Authorization Context and Key Principles sections plus the
+// assessment skill sections, and the OKF reporting extension (okf.markdown
+// prompt section, okf command, reference bundle) is not appended. Pseudo-
+// commands, scanners and commands, scanner subagent definitions, virtual file
+// mounts, IOA and every other extension stay installed: an embedded host that
+// owns the ledger supplies its own role contract and finding path, so the
+// benchmark-specific role assumptions and reporting interface would conflict
+// with it.
 const excludeToolsEnv = "CYBER_EXCLUDE_TOOLS"
 
 // excludedTools parses CYBER_EXCLUDE_TOOLS into a lower-cased set. It reads the

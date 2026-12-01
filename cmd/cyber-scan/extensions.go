@@ -61,7 +61,14 @@ func extensions(config appConfig, loop agent.Loop, workDir string, proxy *proxye
 	extensions = append(extensions, gateway.New(config.Gateway, bindings...))
 	// The loop installation publishes agent.Loop, so it precedes every
 	// extension that runs against one.
-	extensions = append(extensions, okfext.New(prompt.MainSystem, scan.ScannerSystemTarget), loopext.New(loop))
+	// CYBER_EXCLUDE_TOOLS=benchmark removes the OKF reporting extension: an
+	// embedded host that owns the ledger reports findings through its own
+	// interface, so the okf.markdown prompt section, the okf command and the
+	// reference bundle stay out of its prompt surface.
+	if !toolExcluded("benchmark") {
+		extensions = append(extensions, okfext.New(prompt.MainSystem, scan.ScannerSystemTarget))
+	}
+	extensions = append(extensions, loopext.New(loop))
 	// CYBER_EXCLUDE_TOOLS removes the model-facing subagent tool (profile.go
 	// skips subagentext.NewTools). The Point itself is only dropped when no
 	// engine extension is composed: the scan engines install scanner subagent
@@ -74,7 +81,14 @@ func extensions(config appConfig, loop agent.Loop, workDir string, proxy *proxye
 
 	if !config.SkipEngines {
 		config.Scanner.Crawler = katana.Crawl
-		extensions = append(extensions, scannerext.New(config.Scanner, workDir), protonext.New(protonext.Config{Directory: workDir}))
+		// CYBER_EXCLUDE_TOOLS=benchmark builds the scanner extension without
+		// the benchmark role contract; the tool surface is identical.
+		if toolExcluded("benchmark") {
+			extensions = append(extensions, scannerext.NewTools(config.Scanner, workDir))
+		} else {
+			extensions = append(extensions, scannerext.New(config.Scanner, workDir))
+		}
+		extensions = append(extensions, protonext.New(protonext.Config{Directory: workDir}))
 
 		extensions = append(extensions, discovery...)
 	}

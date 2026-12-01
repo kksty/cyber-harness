@@ -48,6 +48,7 @@ type Extension struct {
 	workDir       string
 	engines       *engine.Set
 	executionOnly bool
+	toolsOnly     bool
 	files         *files.Files
 }
 
@@ -60,6 +61,14 @@ func New(config Config, workDir string) *Extension {
 // with the AI-enhanced distribution.
 func NewExecution(config Config, workDir string) *Extension {
 	return &Extension{config: config, workDir: workDir, executionOnly: true}
+}
+
+// NewTools installs the scanner tool surface without the benchmark contract:
+// the prompt contributions carry only the tool sections, and the skill bundle
+// serves the tools-only skill document. Commands, file mounts, scanner subagent
+// definitions, worker model configuration and the availability table match New.
+func NewTools(config Config, workDir string) *Extension {
+	return &Extension{config: config, workDir: workDir, toolsOnly: true}
 }
 
 func (e *Extension) Load(scope *extension.Scope) error {
@@ -117,10 +126,23 @@ func (e *Extension) Load(scope *extension.Scope) error {
 		if err != nil {
 			return err
 		}
-		if err := extension.Add(scope, scannerPromptContribution(), cyberPromptContribution()); err != nil {
+		// The tool contribution is registered before the benchmark contract so
+		// its sections exist when cyberPromptContribution positions its own
+		// between them; the benchmark contribution registers last and only on
+		// the full distribution.
+		contributions := []prompt.Contribution{scannerPromptContribution(), scannerToolsPromptContribution()}
+		if !e.toolsOnly {
+			contributions = append(contributions, cyberPromptContribution())
+		}
+		if err := extension.Add(scope, contributions...); err != nil {
 			return err
 		}
 		bundle, bundleDiags := scannerskills.Bundle()
+		skillFS := scannerskills.FS()
+		if e.toolsOnly {
+			bundle, bundleDiags = scannerskills.ToolsBundle()
+			skillFS = scannerskills.ToolsFS()
+		}
 		for _, diag := range bundleDiags {
 			logger.Warnf("scanner skills: %s %s", diag.Path, diag.Message)
 		}
@@ -135,7 +157,7 @@ func (e *Extension) Load(scope *extension.Scope) error {
 		}
 		e.files = filesCap
 		for _, dir := range []string{"cyber", "scan"} {
-			sub, err := fs.Sub(scannerskills.FS(), dir)
+			sub, err := fs.Sub(skillFS, dir)
 			if err != nil {
 				return err
 			}

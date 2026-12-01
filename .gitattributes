@@ -3,5 +3,9 @@
 # A CR would land inside the tag values and produce tags that match nothing.
 editions.env text eol=lf
 *.golden text eol=lf
+# go:embed embeds the working-tree bytes, and the split cyber skill documents
+# (exts/scanner/skills/cyber/SKILL.md + assessment.md) are spliced on \n
+# section boundaries, so every Markdown checkout must stay LF.
+*.md text eol=lf
 go.mod text eol=lf
 go.sum text eol=lf

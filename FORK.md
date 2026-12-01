@@ -481,6 +481,69 @@ checkout.
     Rollback: delete the windows `TestMain` and restore `requirePOSIXShell` to
     the empty helper; test-only change, no runtime behavior.
 
+21. **`feat(scanner): exclude the benchmark role contract via
+    CYBER_EXCLUDE_TOOLS=benchmark`** (2026-12-01, Saker embedded-host role
+    contract)
+    `exts/scanner/prompt_cyber.go`, `exts/scanner/extension.go`,
+    `exts/scanner/skills/skills.go`, `.gitattributes`,
+    `exts/scanner/skills/cyber/SKILL.md`,
+    `exts/scanner/skills/cyber-assessment.md` (new),
+    `exts/scanner/testdata/cyber_skill_original.golden` (new),
+    `exts/scanner/{prompt_cyber_test.go,commands_test.go}`,
+    `exts/scanner/skills/skills_test.go`,
+    `cmd/cyber-scan/{extensions.go,exclude_tools.go,exclude_tools_test.go}`.
+    Root cause: `cmd/cyber-scan` is the benchmark distribution, so Saker's scan
+    node sessions inherited the benchmark role contract — the main-prompt
+    benchmark identity with `## Authorization Context` and `## Key Principles`
+    (`cyberPromptContribution`), the cyber skill's `## Report Generation`,
+    `## Verification Standard` and `## Evidence & Findings` assessment sections
+    (with the `{{findings_path}}` placeholder), and the OKF reporting extension
+    (`okf.markdown` prompt section, `okf` command, reference bundle). An
+    embedded host that owns the ledger supplies its own role contract and
+    reports findings through its own interface, so those sections conflict with
+    it. `CYBER_EXCLUDE_TOOLS` gains the recognized name `benchmark`: the
+    scanner extension is built by the new `NewTools` constructor, which
+    registers the tool prompt contribution (`scanner.commands`: pseudo-command
+    section on the main prompt; the full worker document — identity,
+    environment, tools, commands, skills, loaded skills, constraints — on
+    `scan.ScannerSystemTarget`) and the tools-mode skill bundle, and the OKF
+    extension is not appended. The default composition registers the tool
+    contribution first and `cyberPromptContribution` (benchmark contract)
+    second; `Document.After` re-inserts authorization/principles at the
+    original positions, so unset behaves byte-identically. The cyber skill
+    document is split into the tools-only `SKILL.md` plus
+    `cyber-assessment.md` (three sections verbatim); benchmark mode
+    reassembles the original bytes for every read path (bundle `ReadVirtual`
+    and the files mount), tools mode serves only `SKILL.md`; `okf/`,
+    `reference/` and `scan/` stay readable in both modes. Commands, file
+    mounts, scanner subagent definitions, worker model wiring, the
+    availability table and every other extension are unchanged. `.gitattributes`
+    pins `*.md text eol=lf`: `go:embed` embeds the working-tree bytes and the
+    skill splicing runs on `\n` section boundaries, so a CRLF checkout without
+    the rule would miss every boundary and fail the scanner extension load on
+    the default distribution too. The snapshot lives outside the embedded tree
+    as `exts/scanner/testdata/cyber_skill_original.golden` (pinned LF by the
+    existing `*.golden` rule), and
+    `TestEmbeddedSkillDocumentsHaveNoCarriageReturns` fails on a CRLF checkout
+    instead of letting the load break. The assessment document sits outside
+    the mounted `cyber/` and `scan/` directories, so neither mode exposes it
+    and the `cyber/` listing matches the pre-split distribution.
+    Tests: `go test ./exts/scanner/... ./cmd/cyber-scan -count=1` with the scan
+    node tags (`forceposix emptytemplates noembed osusergo netgo sqlite`,
+    `CGO_ENABLED=0`). `TestCyberPromptMatchesGolden` pins both prompts to the
+    pre-split goldens (T1); `TestToolsOnlyPromptOmitsBenchmarkContract` pins
+    the tools-only prompt surface (T2); `TestCyberSkillDocumentMatchesGolden`
+    and `TestToolsBundleServesToolsOnlyDocument` pin the skill bytes and the
+    tools-only body without `{{findings_path}}` (T3);
+    `TestEmbeddedSkillDocumentsHaveNoCarriageReturns` fails on a CRLF checkout
+    missing the `*.md` attribute rule;
+    `TestExcludedBenchmarkRemovesOKFAndBenchmarkContract` pins the composition
+    root with and without the variable (T4).
+    Rollback: start the scan node without `benchmark` in
+    `CYBER_EXCLUDE_TOOLS`; no configuration field, flag or stored data is
+    involved. Reverting the code restores the single-file skill and the
+    combined prompt contribution.
+
 ## Superseded patches
 
 These commits were on `saker/fixes` and are intentionally **not** carried after
