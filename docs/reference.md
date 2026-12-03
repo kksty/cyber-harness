@@ -194,6 +194,7 @@ misc:
 | --- | --- |
 | `--ioa-url` | IOA server URL |
 | `--server-token` | 当前 IOA 命令作用域的服务凭据 |
+| `--ioa-db` | `ioa serve` 的 SQLite 路径（默认 `<data-dir>/ioa.db`；`:memory:` 显式不落盘） |
 | `--node-id` | 通用节点 ID |
 | `--node-name` | 通用节点名称，供注册使用 |
 | `--space` | IOA 空间名（默认 `default`） |

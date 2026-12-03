@@ -105,3 +105,46 @@ func TestAgentHarnessDefaultsToStandardLoop(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+// An embedded host that owns its own delegation lifecycle must be able to keep
+// the native subagent tool out of every session without abandoning the session
+// runtime. Before Config.ExcludeTools the constructor always appended the tool,
+// so the only switch was the scan node's CYBER_EXCLUDE_TOOLS environment
+// variable, which a library embedder does not control. This case pins the
+// constructor switch and the same name vocabulary as the environment list.
+func TestSessionHarnessExcludeToolsOmitsTheSubagentTool(t *testing.T) {
+	build := func(exclude []string) *harness.Harness {
+		h, err := harness.New(harness.Config{
+			Base:         harness.BaseConfig{Directory: t.TempDir(), Provider: provider.StartupConfig{Mode: provider.StartupDisabled}},
+			Session:      &agentsession.Config{},
+			ExcludeTools: exclude,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return h
+	}
+	probe := func(h *harness.Harness) error {
+		if err := h.Load(t.Context()); err != nil {
+			t.Fatal(err)
+		}
+		executor, err := h.Tools()
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = executor.ExecuteTool(t.Context(), "subagent", `{"action":"catalog"}`)
+		return err
+	}
+
+	plain := build(nil)
+	defer func() { _ = plain.Close(context.Background()) }()
+	if err := probe(plain); err != nil {
+		t.Fatalf("default harness did not register the subagent tool: %v", err)
+	}
+
+	excluded := build([]string{" Subagent "})
+	defer func() { _ = excluded.Close(context.Background()) }()
+	if err := probe(excluded); err == nil {
+		t.Fatal("ExcludeTools did not omit the subagent tool")
+	}
+}

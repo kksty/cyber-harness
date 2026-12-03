@@ -121,10 +121,13 @@ checkout.
    The harness always installs the native `subagent` tool once a session
    configuration exists; `--tools` only selects search/browser/record and
    `--no-agent` removes the whole agent. A subagent child session is created
-   outside Saker's ledger (no run/usage/parent/cancel record), so Saker starts
-   every host with `CYBER_EXCLUDE_TOOLS=subagent` and keeps
-   `--allow-native-subagent` as the explicit operator escape hatch. The
-   variable is an exclusion list owned by the host process, not a prompt rule.
+   outside the embedding host's record, so at the time of this patch Saker
+   started every host with `CYBER_EXCLUDE_TOOLS=subagent`. The variable is an
+   exclusion list owned by the host process, not a prompt rule.
+   Superseded 2026-12-03: an embedded host that projects child sessions and
+   their usage onto the parent run can hand executors the tool (Saker now
+   excludes only `benchmark`; see Local patch 22 and Saker `hostEnv`). There is
+   no `--allow-native-subagent` flag; the host environment is the only switch.
    Tests: `go test ./cmd/aiscan`.
 
 6. **Native command invocation directories** (2026-11-06, Saker D127)
@@ -544,6 +547,112 @@ checkout.
     involved. Reverting the code restores the single-file skill and the
     combined prompt contribution.
 
+22. **`docs(subagent): state the mode boundaries in the tool description`**
+    (2026-12-03, Saker embedded-host delegation)
+    `agent/subagent/sessionexec/{tool.go,tool_description_test.go}`.
+    Root cause: the `subagent` tool description is the only model-visible text
+    describing the three modes. It listed "sync/async/fork" but not what each
+    mode's context carries, how a background result comes back, or that a child
+    session is owned by the parent. An embedded host (Saker) hands executors
+    this tool on demand so noisy local probes, branch attempts from an
+    established footing and parallel background recon stay out of the main
+    context; without the boundary words the model cannot choose a mode, and the
+    host's prompt would have to restate harness mechanics, which the
+    "tools own their docs" rule forbids. The description now states: sync is
+    foreground and returns in the call (timeout is sync-only); async is
+    background and reports back later as a `subagent_completion` message; fork
+    inherits the conversation to the last complete tool batch and cannot
+    inherit a partial parallel batch; a child's final answer is the only
+    result, it never writes the parent's record, and its session ends with the
+    parent session. Anonymous children default to async; a registered name uses
+    its catalog default.
+    Tests: `go test ./agent/subagent/...`; the new
+    `TestSubagentToolDescriptionNamesModesAndBoundaries` fails on the previous
+    description (none of the boundary words are present).
+    Rollback: restore the previous description string. Documentation only: no
+    runtime behavior, tool schema or stored data changes.
+
+23. **`feat(harness): let embedded hosts exclude native tools`**
+    (2026-12-03, Saker embedded-host delegation)
+    `pkg/harness/{harness.go,harness_test.go}`.
+    Root cause: `harness.New` appended the native `subagent` tool whenever a
+    session runtime was configured. The only switch was `CYBER_EXCLUDE_TOOLS`,
+    parsed in `cmd/cyber-scan`, so a library embedder using `pkg/harness` could
+    not keep the tool out — for example a host that owns its own delegation
+    ledger and accounts for child sessions itself. `Config.ExcludeTools []string`
+    now omits model-facing tools by name with the same case-insensitive,
+    trimmed vocabulary as the scan-node variable. Only the tool registration is
+    skipped; the subagent extension and its definitions stay installed for other
+    consumers, and scan-node behavior is unchanged.
+    Tests: `go test ./pkg/harness`; the new
+    `TestSessionHarnessExcludeToolsOmitsTheSubagentTool` fails on the previous
+    constructor for the excluded case.
+    Rollback: leave `Config.ExcludeTools` empty. No default behavior, tool
+    schema or stored data changes.
+
+24. **`fix(hub): persist the browser IOA store next to the hub database`**
+    (2026-12-03, Saker message continuity)
+    `cmd/cyber-harness/{main.go,main_test.go}`,
+    `cmd/cyber-scan/{ioa.go,ioa_composition.go,ioa_serve_test.go,cli_test.go}`,
+    `exts/ioa/server/{options.go,options_test.go}`,
+    `tools/ioa/server/service_test.go`.
+    Root cause: the hub built `ioaserver.NewBrowser` with `AccessKey` only, so
+    `tools/ioa/server` fell back to `:memory:`; every hub restart lost IOA
+    spaces, messages and per-recipient cursors, turning a restart into a silent
+    message gap the operator could not see. `ioaDatabase` now derives
+    `<dir of --db>/ioa.db` for a file-backed hub and keeps `:memory:` only for
+    an explicitly in-memory one. The IOA server already supported `Database`;
+    this patch closes the assembly gap. The standalone `cyber-scan ioa serve`
+    had the same gap at the other entry point and now derives
+    `<data-dir>/ioa.db` when nothing is configured (`--ioa-db` /
+    `ioa.server.db` override it, `:memory:` keeps the in-memory relay); before
+    this it always passed no `Database`, so a relay lost every space, message
+    and cursor on restart.
+    Tests: `go test ./cmd/cyber-harness ./cmd/cyber-scan ./tools/ioa/server ./exts/ioa/server`;
+    `TestIOADatabaseFollowsTheHubDatabase` fails on the previous constructor for
+    file-backed paths,
+    `TestFileBackedStoreKeepsMessagesAcrossRestart` pins the store contract the
+    wiring relies on, and `TestRunIOAServePersistsToTheDataDirectory` fails when
+    the serve path passes no `Database` (no `<data-dir>/ioa.db` is created).
+    Rollback: leave the database path empty on the hub (`--db` file-backed keeps
+    the default) or set `:memory:` explicitly for a temporary standalone relay;
+    no schema or stored data of other extensions changes.
+
+25. **`feat(ioa): validate protocol message bodies on the shared write path`**
+    (2026-12-03, Saker collaboration switch, 4.4 step 2)
+    `tools/ioa/server/{service.go,service_test.go}`.
+    Root cause: the owned IOA server accepted any message body. The
+    checkpoint/handoff/swarm/team bodies are wire protocols with embedded JSON
+    Schemas at `ioa://skills/<name>/schema.json`; a malformed body was stored
+    and only failed (or was silently misread) at the next consumer. The server
+    write path is shared by `ioa send` and the console bridge, so validation
+    belongs there: a POST message whose `content_type` names an embedded skill
+    is compiled against that schema (cached) and refused with 422 before it
+    reaches the store; content types without an embedded schema (plain
+    collaboration text, reviewer replies) pass through unchanged. The refusal
+    body matches the external server's `{"detail": ...}` shape.
+    Tests: `go test ./tools/ioa/... ./exts/ioa/...`;
+    `TestMessageWriteValidatesTheProtocolSchemaAtTheServer` fails on the
+    previous server for the malformed checkpoint (it was stored, error nil).
+    Rollback: drop the `ServeHTTP` validation call; no stored data, schema or
+    client change.
+
+26. **`docs(session): record the /resume continuation-id text contract`**
+    (2026-12-03, Saker restart recovery)
+    `agent/session/{commands.go,commands_test.go}`.
+    Root cause: the rotated continuation id exists only in the `/resume` result
+    text (`已恢复 N 条消息：<path>（session=<id>）`). `CommandResult` has no
+    session field, and the continuation's own `SessionStarted.ParentSessionId`
+    is on a timeline that cannot be read before the id is known, so an AOP
+    caller must parse the sentence. Saker does exactly that in
+    `internal/aopexec/history_resume.go`; a wording change without it would turn
+    restart recovery into a named failure (not a silent fresh session, but still
+    a broken recovery). This patch only comments the cross-repository contract
+    and pins the single-text result shape; no proto or runtime change.
+    Tests: `go test ./agent/session -run TestResumeCommandIsWorkspaceScoped`.
+    Rollback: revert the comment and the single-content assertion; behavior is
+    unchanged. A structured field requires regenerating protos (blocked without
+    protoc; see Saker docs/03 §4.9).
 ## Superseded patches
 
 These commits were on `saker/fixes` and are intentionally **not** carried after

@@ -16,7 +16,7 @@ cyber-harness --token replace-me
 
 访问 `http://127.0.0.1:8080` 并登录后，选择执行节点创建会话并提交任务。文件路径和工具能力来自该节点；scan、audit 和自定义 profile 可以同时连接。快速连接面板提供 scan 与 audit 下载和接入命令。
 
-Web 宿主通过独立 IOA 服务端扩展挂载 `/ioa`，顶部 IOA 控制台在没有执行节点时也可使用。Web 节点未显式配置 IOA URL 时从 `--server-url` 推导 `/ioa` 地址；也可用 `--ioa-url http://replace-me@192.0.2.10:8080/ioa` 连接独立服务。显式空 URL 禁用外部连接。内置 IOA 当前使用内存存储，重启 Hub 后消息空间会重建。
+Web 宿主通过独立 IOA 服务端扩展挂载 `/ioa`，顶部 IOA 控制台在没有执行节点时也可使用。Web 节点未显式配置 IOA URL 时从 `--server-url` 推导 `/ioa` 地址；也可用 `--ioa-url http://replace-me@192.0.2.10:8080/ioa` 连接独立服务。显式空 URL 禁用外部连接。Hub 内置 IOA 使用 `<--db 所在目录>/ioa.db`（`--db` 为显式 `:memory:` 时保持内存），重启后消息空间与游标仍在；`cyber-scan ioa serve` 的独立服务使用 `<data-dir>/ioa.db`，可用 `--ioa-db` 改路径，`:memory:` 显式不落盘。
 
 生成的安装命令只在执行节点所在机器上运行。Linux/macOS 命令使用临时目录下载并清理压缩包，Windows 命令使用 PowerShell 临时目录；节点进程退出后临时文件会被删除。已经安装过节点时，复制“仅上线”命令即可复用现有二进制。
 
@@ -67,7 +67,7 @@ cyber-audit --workdir /path/to/repository --server-url http://replace-me@192.0.2
 
 ## 子 Agent
 
-主 Agent 可以调用 `subagent`，将独立的分析或执行工作交给子 Agent。`sync` 等待结果后返回，`async` 使用新对话在后台执行，`fork` 继承父对话中最后一个完整工具调用批次边界之前的历史。显式 mode 优先；匿名调用默认 async，具名调用使用定义的默认模式（未填为 sync）。timeout 仅支持 sync。
+主 Agent 可以调用 `subagent`，将独立的分析或执行工作交给子 Agent。工具参数与返回方式以运行中的工具描述为准；本节只讲用法。`sync` 等待结果后返回，`async` 使用新对话在后台执行，`fork` 继承父对话中最后一个完整工具调用批次边界之前的历史。显式 mode 优先；匿名调用默认 async，具名调用使用定义的默认模式（未填为 sync）。timeout 仅支持 sync。
 
 ```text
 subagent(prompt="分析日志")

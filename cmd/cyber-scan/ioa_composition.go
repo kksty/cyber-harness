@@ -55,7 +55,7 @@ func declareResources(cli *hostcli.Registry, agentOptions *cfg.AgentOptions) *cf
 	}))
 	mustDeclare(ioaserver.Declare(resources, func(registry *hostcli.Registry) error {
 		return ioaserver.RegisterCLI(registry, func(ctx context.Context, option ioaserver.Options, env hostcli.Environment) error {
-			return runIOAServe(ctx, option, env.Logger)
+			return runIOAServe(ctx, option, env)
 		})
 	}))
 	mustDeclare(recordext.Declare(resources))

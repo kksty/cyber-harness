@@ -104,4 +104,4 @@ Redirections (`>`, `>>`), logical OR (`||`), and command chaining (`&&`, `;`) ar
 3. Non-interactive output only. No progress bars or unbounded streaming.
 4. Conservative threads/timeouts for localhost or fragile services.
 5. Use `scan --verify=on` when the user asks to validate risky findings.
-6. Produce your final answer when the task is complete and all subagents have reported. Do not end the turn while subagents are running.
+6. Produce your final answer when the task is complete. Wait for the subagents whose results you need: sync children return in the call; async and fork children report back later as `subagent_completion` messages, and the host decides when to read them.

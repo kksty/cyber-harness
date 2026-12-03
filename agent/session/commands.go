@@ -121,6 +121,11 @@ func builtinCommands() []Command {
 			// The rotated session id is part of the result: an AOP caller holds
 			// no in-process Session handle, so this text is how it learns which
 			// continuation to watch and to run the resumed turn on.
+			//
+			// Cross-repository contract: Saker's restart recovery parses
+			// "（session=<id>）" from this sentence (internal/aopexec/history_resume.go).
+			// CommandResult has no session field yet, so changing the wording must
+			// change the Saker parser and both repos' tests in the same batch.
 			outcome := commandText(line, CommandPresentationPlain, fmt.Sprintf("已恢复 %d 条消息：%s（session=%s）", count, target, s.ID()))
 			if next := s.currentState(); next != nil {
 				next.emitCommandResult(outcome.result)

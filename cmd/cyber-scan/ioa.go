@@ -7,6 +7,8 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/chainreactors/cyber/core/extension"
@@ -62,7 +64,11 @@ func runIOAClientCommand(ctx context.Context, mode string, option ioaclient.Opti
 	return fmt.Errorf("unknown query %s", mode)
 }
 
-func runIOAServe(ctx context.Context, option ioaserver.Options, logger telemetry.Logger) (resultErr error) {
+func runIOAServe(ctx context.Context, option ioaserver.Options, env hostcli.Environment) (resultErr error) {
+	logger := env.Logger
+	if logger == nil {
+		logger = telemetry.NopLogger()
+	}
 	listenURL := option.URL
 	if listenURL == "" {
 		listenURL = "http://127.0.0.1:8765"
@@ -71,7 +77,21 @@ func runIOAServe(ctx context.Context, option ioaserver.Options, logger telemetry
 	if err != nil || parsed.Host == "" || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 		return fmt.Errorf("invalid IOA listen URL")
 	}
-	server := ioaserver.New(service.Config{AccessKey: option.Token, MCP: true})
+	// A standalone relay outlives the process only when it has a database. The
+	// Hub derives its browser store from --db; serve follows the resolved data
+	// directory so a restart no longer silently drops spaces, messages and
+	// per-recipient cursors. ":memory:" is still available for a throwaway relay.
+	dataDir := ""
+	if env.Config != nil {
+		dataDir = env.Config.DataDir
+	}
+	database := option.DatabasePath(dataDir)
+	if database != "" {
+		if err := os.MkdirAll(filepath.Dir(database), 0o755); err != nil {
+			return fmt.Errorf("create IOA database directory: %w", err)
+		}
+	}
+	server := ioaserver.New(service.Config{AccessKey: option.Token, Database: database, MCP: true})
 	set, err := extension.New(server)
 	if err != nil {
 		return err
@@ -85,7 +105,11 @@ func runIOAServe(ctx context.Context, option ioaserver.Options, logger telemetry
 		return err
 	}
 	defer listener.Close()
-	logger.Importantf("cyber-scan server store=memory")
+	if database == "" {
+		logger.Importantf("cyber-scan server store=memory")
+	} else {
+		logger.Importantf("cyber-scan server store=file db=%s", database)
+	}
 	logger.Infof("  agent IOA connect: cyber-scan agent --transport local --ioa-url http://%s@%s", server.Server().AccessKey(), listener.Addr())
 	return serveManagedHTTP(ctx, &http.Server{Handler: server.Server().Handler()}, listener, set.Close)
 }

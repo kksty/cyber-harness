@@ -2,6 +2,7 @@ package session
 
 import (
 	"context"
+	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -223,8 +224,26 @@ func TestResumeCommandIsWorkspaceScoped(t *testing.T) {
 	if _, err := session.Command(t.Context(), "/resume ../"+filepath.Base(outside)+"/history.jsonl"); err == nil || !strings.Contains(err.Error(), "工作目录") {
 		t.Fatalf("relative escape = %v", err)
 	}
-	if _, err := session.Command(t.Context(), "/resume "+filepath.Base(insidePath)); err != nil {
+	result, err := session.Command(t.Context(), "/resume "+filepath.Base(insidePath))
+	if err != nil {
 		t.Fatalf("workspace path = %v", err)
+	}
+	// An AOP caller holds no in-process Session handle: the rotated id printed
+	// in the /resume result text is how it learns which continuation to run the
+	// resumed turn on (Saker parses "（session=<id>）"). Lock the shape here so a
+	// wording change cannot silently break restart recovery on the host side.
+	rotated := session.ID()
+	if rotated == "resume-cmd" {
+		t.Fatal("/resume did not rotate to a continuation session")
+	}
+	// Saker's parser reads the whole result as one text content
+	// (internal/aopexec's commandResultText); a multi-part or non-text result would
+	// change what it sees. Both shapes are part of the same cross-repo contract.
+	if len(result.GetContent()) != 1 {
+		t.Fatalf("/resume result has %d content parts, want exactly one text part", len(result.GetContent()))
+	}
+	if text := result.GetContent()[0].GetText().GetText(); !strings.Contains(text, fmt.Sprintf("（session=%s）", rotated)) {
+		t.Fatalf("/resume result = %q, want the rotated id as （session=%s）", text, rotated)
 	}
 	if text := persistenceMessagesText(session.MessagesSnapshot()); !strings.Contains(text, "old user") || !strings.Contains(text, "old assistant") {
 		t.Fatalf("resumed context = %q", text)

@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"os/signal"
+	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -73,6 +75,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		_, err := fmt.Fprintf(stdout, "cyber-harness v%s\n", cfg.Version)
 		return err
 	}
+	ioaStore := ioaDatabase(opts.DB)
 	explicit := cfg.Option{LLMOptions: opts.LLMOptions, MiscOptions: opts.MiscOptions, Sections: codec.Sections}
 	cfg.CaptureExplicitFlags(&explicit, parser)
 	option := explicit
@@ -103,6 +106,23 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 			ConfigAPI: managementapi.ConfigOptions{Sections: codec.Sections}, RuntimeLLM: store.RuntimeLLM,
 			Scans: &webservice.ScanServiceConfig{MaxConcurrent: opts.MaxScans, ScanTimeout: time.Duration(opts.ScanTimeout) * time.Second},
 		},
-		Extensions: []extension.Extension{ioaserver.NewBrowser(ioaservice.Config{AccessKey: key})},
+		Extensions: []extension.Extension{ioaserver.NewBrowser(ioaservice.Config{AccessKey: key, Database: ioaStore})},
 	})
+}
+
+// ioaDatabase places the browser IOA store next to the hub database. Messages,
+// spaces and per-recipient cursors must survive a hub restart: the in-memory
+// store loses them the moment the process exits, which turned every restart into
+// a silent message gap. A file-backed hub therefore keeps its IOA store in the
+// same directory; an explicitly in-memory hub keeps it in memory too.
+func ioaDatabase(db string) string {
+	db = strings.TrimSpace(db)
+	if db == "" || db == ":memory:" || strings.HasPrefix(db, "file::memory:") {
+		return ""
+	}
+	dir := filepath.Dir(db)
+	if dir == "." {
+		return "ioa.db"
+	}
+	return filepath.Join(dir, "ioa.db")
 }

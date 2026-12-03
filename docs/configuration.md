@@ -106,11 +106,12 @@ ioa.client:
 ioa.server:
   url: http://127.0.0.1:8765
   token: server-access-key
+  db: ""                # 独立服务存储：留空为 <data-dir>/ioa.db，":memory:" 显式不落盘
 ```
 
-客户端 `url` 决定协作服务，`token` 是注册所用的服务凭据，`space` 默认为 `default`；未配置 URL 时，Web 节点从 `--server-url` 推导 `/ioa` 连接；没有 Web 地址时使用产品安装的进程内客户端。服务端配置独立 HTTP 服务的监听 URL 与 access key。Web 中的浏览器桥接由 Hub 宿主装配，操作见[Web 与协作](user/web.md#ioa-消息空间)。
+客户端 `url` 决定协作服务，`token` 是注册所用的服务凭据，`space` 默认为 `default`；未配置 URL 时，Web 节点从 `--server-url` 推导 `/ioa` 连接；没有 Web 地址时使用产品安装的进程内客户端。服务端配置独立 HTTP 服务的监听 URL、access key 与 SQLite 路径（留空落在 `<data-dir>/ioa.db`）。Web 中的浏览器桥接由 Hub 宿主装配，操作见[Web 与协作](user/web.md#ioa-消息空间)。
 
-`--ioa-url`、`--server-token`、`--space` 覆盖对应命令作用域的配置，`ioa serve --addr/--token` 设置独立服务。身份只配置在 `node.name`，连接设置分别放在 `ioa.client` 与 `ioa.server`。服务端不使用客户端的 space。
+`--ioa-url`、`--server-token`、`--space` 覆盖对应命令作用域的配置，`ioa serve --addr/--token` 设置独立服务的监听与凭据，`--ioa-db` 设置存储路径。身份只配置在 `node.name`，连接设置分别放在 `ioa.client` 与 `ioa.server`。服务端不使用客户端的 space。
 
 字段缺失与显式空字符串不同：客户端 `url: ""` 禁用自动推导的外部连接。密钥与 URL 凭据在配置视图中脱敏，保存留空密钥保留已有值；连接或策略变更按候选 Profile 校验与替换，不迁移旧会话。IOA 地址和 Web 节点的 `--server-url` 分别配置。
 

@@ -931,6 +931,19 @@ func TestParseCLIIOAServeCommandUsesURL(t *testing.T) {
 	}
 }
 
+// The serve CLI exposes the database path: an explicitly configured file is
+// what a relay operator uses to keep messages across restarts.
+func TestParseCLIIOAServeCommandKeepsDatabase(t *testing.T) {
+	db := filepath.Join(t.TempDir(), "relay.db")
+	parsed, err := parseCLI([]string{"ioa", "serve", "--ioa-db", db}, io.Discard)
+	if err != nil {
+		t.Fatalf("parseCLI() error = %v", err)
+	}
+	if got := parsed.Option.Extensions["ioa.server"]["db"]; got != db {
+		t.Fatalf("ioa.server.db = %v, want %q", got, db)
+	}
+}
+
 func TestResolveScannerModeForVerifyModes(t *testing.T) {
 	mode, args, err := resolveScannerMode([]string{"scan", "-i", "127.0.0.1"}, "")
 	if err != nil {
