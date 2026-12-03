@@ -36,6 +36,10 @@ type runtimeSemanticProvider struct {
 	calls   int
 	started chan struct{}
 	release chan struct{}
+	// blockOn selects which call blocks on started/release. 0 keeps the
+	// original "first call" behavior; n blocks the nth call. A test that needs
+	// a second run to stay active uses blockOn: 2.
+	blockOn int
 	usage   *aop.TokenUsage
 }
 
@@ -46,7 +50,8 @@ func (p *runtimeSemanticProvider) ChatCompletion(ctx context.Context, _ *provide
 	p.calls++
 	call := p.calls
 	p.mu.Unlock()
-	if call == 1 && p.started != nil {
+	block := (p.blockOn == 0 && call == 1) || (p.blockOn != 0 && call == p.blockOn)
+	if block && p.started != nil {
 		close(p.started)
 		select {
 		case <-p.release:

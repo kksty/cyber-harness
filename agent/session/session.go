@@ -117,6 +117,9 @@ type Session struct {
 type Run struct {
 	sessionID string
 	turnID    string
+	// automatic is true for a continuation the session mailbox started on its
+	// own. A cancel must stop these even when it names an older, ended turn.
+	automatic bool
 	done      chan struct{}
 	cancel    context.CancelFunc
 	mu        sync.Mutex
@@ -487,6 +490,15 @@ func (m *sessionMailbox) kickAutomatic() {
 	}
 }
 
+// clearAutomaticPending releases the mailbox's "a continuation was requested"
+// mark without starting one. A cancel sets the session-level stop and calls
+// this, so a later explicit run is not blocked by a stale pending mark.
+func (m *sessionMailbox) clearAutomaticPending() {
+	m.mu.Lock()
+	m.automaticPending = false
+	m.mu.Unlock()
+}
+
 type sessionState struct {
 	runtime          *Runtime
 	id               string
@@ -508,6 +520,7 @@ type sessionState struct {
 	mu          sync.Mutex
 	pending     int
 	closed      bool
+	autoStopped bool
 	closeReason SessionCloseReason
 	starting    bool
 	closeErr    error
@@ -913,14 +926,60 @@ func (rt *Runtime) CancelSessionRun(sessionID, turnID string) error {
 	run := rt.runs[turnID]
 	_, state := rt.findSessionLocked(sessionID)
 	rt.mu.RUnlock()
-	actualID := sessionID
-	if state != nil {
-		actualID = state.id
+	if state == nil {
+		return fmt.Errorf("session %q is not open", sessionID)
 	}
-	if run == nil || run.sessionID != actualID {
+	actualID := state.id
+	if run != nil && run.sessionID != actualID {
+		// Wrong-session request: never stop another session's work.
 		return fmt.Errorf("turn %q is not active in session %q", turnID, sessionID)
 	}
-	run.cancel()
+	// A late cancel may name a turn the session has already replaced with a
+	// newer explicit run. The control plane has moved on: stop only the named
+	// turn (if it is still active), never the newer run's automatic
+	// continuation. This is the ordering guard for the session-scoped stop.
+	rt.mu.RLock()
+	lateForNewerRun := false
+	for _, candidate := range rt.runs {
+		if candidate.sessionID == actualID && !candidate.automatic && candidate.turnID != turnID {
+			lateForNewerRun = true
+			break
+		}
+	}
+	rt.mu.RUnlock()
+	if lateForNewerRun {
+		if run != nil {
+			run.cancel()
+			return nil
+		}
+		return fmt.Errorf("turn %q is not active in session %q", turnID, sessionID)
+	}
+	// A cancel is a session-scoped stop, not only a turn-scoped one. The
+	// runtime owns automatic turns: the named turn may already have ended and
+	// an automatic continuation may be pending or running while the control
+	// plane still remembers only the turn it dispatched. Stop automatic
+	// continuation before cancelling, so a finishing automatic turn cannot
+	// kick the next one.
+	state.stopAutomaticContinuation()
+	state.inbox.clearAutomaticPending()
+	var toCancel []*Run
+	rt.mu.RLock()
+	if run != nil {
+		toCancel = append(toCancel, run)
+	}
+	for _, candidate := range rt.runs {
+		if candidate == run || candidate.sessionID != actualID || !candidate.automatic {
+			continue
+		}
+		toCancel = append(toCancel, candidate)
+	}
+	rt.mu.RUnlock()
+	for _, candidate := range toCancel {
+		candidate.cancel()
+	}
+	if run == nil {
+		return fmt.Errorf("turn %q is not active in session %q", turnID, sessionID)
+	}
 	return nil
 }
 
@@ -1290,6 +1349,12 @@ func (s *sessionState) startRun(ctx context.Context, input RunInput) (*Run, erro
 	if !input.automatic && !input.Continue && !hasRunInput(runInputContent(input)) {
 		return nil, fmt.Errorf("run input is empty")
 	}
+	if input.automatic && s.automaticContinuationStopped() {
+		// The session was cancelled after the turn the control plane named.
+		// Do not let the mailbox start a new automatic turn for it.
+		s.inbox.clearAutomaticPending()
+		return nil, fmt.Errorf("automatic continuation is stopped")
+	}
 	turnID := strings.TrimSpace(input.TurnID)
 	if turnID == "" {
 		turnID = s.runtime.nextRuntimeID("turn")
@@ -1298,7 +1363,7 @@ func (s *sessionState) startRun(ctx context.Context, input RunInput) (*Run, erro
 		ctx = context.Background()
 	}
 	runCtx, runCancel := context.WithCancel(ctx)
-	run := &Run{sessionID: s.id, turnID: turnID, done: make(chan struct{}), cancel: runCancel}
+	run := &Run{sessionID: s.id, turnID: turnID, automatic: input.automatic, done: make(chan struct{}), cancel: runCancel}
 	s.runtime.mu.Lock()
 	if err := s.runtime.ctx.Err(); err != nil {
 		s.runtime.mu.Unlock()
@@ -1352,6 +1417,11 @@ func (s *sessionState) startRun(ctx context.Context, input RunInput) (*Run, erro
 	if err := s.admit(runCtx, op); err != nil {
 		s.runtime.releaseRun(run)
 		return nil, err
+	}
+	if !input.automatic {
+		// An explicit turn is the control plane's next instruction: lift the
+		// stop a previous cancel set for this session.
+		s.resumeAutomaticContinuation()
 	}
 	return run, nil
 }
@@ -1473,11 +1543,39 @@ func runInputContent(input RunInput) []*aop.Content {
 	return input.Content
 }
 
+// stopAutomaticContinuation prevents the mailbox from starting another
+// automatic turn for this session. It survives the cancelled turn: the control
+// plane only names the turn it dispatched, while the runtime may already have
+// started an automatic continuation. An explicit run clears it.
+func (s *sessionState) stopAutomaticContinuation() {
+	s.mu.Lock()
+	s.autoStopped = true
+	s.mu.Unlock()
+}
+
+func (s *sessionState) resumeAutomaticContinuation() {
+	s.mu.Lock()
+	s.autoStopped = false
+	s.mu.Unlock()
+}
+
+func (s *sessionState) automaticContinuationStopped() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.autoStopped
+}
+
 func (s *sessionState) startAutomaticRun() {
 	s.mu.Lock()
-	closed := s.closed
+	closed, stopped := s.closed, s.autoStopped
 	s.mu.Unlock()
 	if closed {
+		return
+	}
+	if stopped {
+		// The cancel already stopped automatic continuation; release the
+		// mailbox so a later explicit run can resume it.
+		s.inbox.clearAutomaticPending()
 		return
 	}
 	_, _ = s.startRun(s.ctx, RunInput{automatic: true})
