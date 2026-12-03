@@ -941,6 +941,21 @@ func (s *Session) Run(ctx context.Context, input RunInput) (*Run, error) {
 }
 
 func (s *Session) Command(ctx context.Context, line string) (*types.CommandResult, error) {
+	result, err := s.command(ctx, line)
+	if err != nil {
+		return nil, err
+	}
+	// Every result names the session that produced it, and a rotating command
+	// rotates before returning: this is the continuation id, not the closed one.
+	// A remote caller holds no Session handle, so this field is how it learns
+	// which session to run the next turn on.
+	if result != nil {
+		result.SessionId = s.ID()
+	}
+	return result, nil
+}
+
+func (s *Session) command(ctx context.Context, line string) (*types.CommandResult, error) {
 	state := s.currentState()
 	if state == nil {
 		return nil, fmt.Errorf("session is not configured")

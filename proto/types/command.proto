@@ -25,6 +25,11 @@ message CommandResult {
   string command = 3;
   string presentation = 4;
   repeated aop.Content content = 5;
+  // The session this result belongs to. A rotating command (/clear, /compact,
+  // /resume) closes the session it ran on and reports its continuation here, so
+  // a remote caller learns which session to run the next turn on without
+  // parsing the human-readable content.
+  string session_id = 6;
 }
 
 message CommandReceipt {

@@ -228,17 +228,18 @@ func TestResumeCommandIsWorkspaceScoped(t *testing.T) {
 	if err != nil {
 		t.Fatalf("workspace path = %v", err)
 	}
-	// An AOP caller holds no in-process Session handle: the rotated id printed
-	// in the /resume result text is how it learns which continuation to run the
-	// resumed turn on (Saker parses "（session=<id>）"). Lock the shape here so a
-	// wording change cannot silently break restart recovery on the host side.
+	// An AOP caller holds no in-process Session handle. The continuation id is
+	// the result's structured SessionId (Saker's restart recovery reads it), so
+	// the command itself reports where the resumed turn must run.
 	rotated := session.ID()
 	if rotated == "resume-cmd" {
 		t.Fatal("/resume did not rotate to a continuation session")
 	}
-	// Saker's parser reads the whole result as one text content
-	// (internal/aopexec's commandResultText); a multi-part or non-text result would
-	// change what it sees. Both shapes are part of the same cross-repo contract.
+	if got := result.GetSessionId(); got != rotated {
+		t.Fatalf("/resume result session_id = %q, want the continuation %q", got, rotated)
+	}
+	// The console still reads the id from the result text; lock its shape so a
+	// wording change does not silently hide the continuation from a human.
 	if len(result.GetContent()) != 1 {
 		t.Fatalf("/resume result has %d content parts, want exactly one text part", len(result.GetContent()))
 	}

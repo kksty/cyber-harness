@@ -637,22 +637,26 @@ checkout.
     Rollback: drop the `ServeHTTP` validation call; no stored data, schema or
     client change.
 
-26. **`docs(session): record the /resume continuation-id text contract`**
+26. **`feat(command): expose the rotating command's continuation as CommandResult.session_id`**
     (2026-12-03, Saker restart recovery)
-    `agent/session/{commands.go,commands_test.go}`.
-    Root cause: the rotated continuation id exists only in the `/resume` result
-    text (`已恢复 N 条消息：<path>（session=<id>）`). `CommandResult` has no
-    session field, and the continuation's own `SessionStarted.ParentSessionId`
+    `proto/types/command.proto`, regenerated `core/types/command.pb.go` +
+    `web/frontend/src/gen/types/command_pb.ts`,
+    `agent/session/{session.go,commands.go,commands_test.go}`.
+    Root cause: the rotated continuation id existed only in the `/resume`
+    result text (`已恢复 N 条消息：<path>（session=<id>）`). `CommandResult` had no
+    session field and the continuation's own `SessionStarted.ParentSessionId`
     is on a timeline that cannot be read before the id is known, so an AOP
-    caller must parse the sentence. Saker does exactly that in
-    `internal/aopexec/history_resume.go`; a wording change without it would turn
-    restart recovery into a named failure (not a silent fresh session, but still
-    a broken recovery). This patch only comments the cross-repository contract
-    and pins the single-text result shape; no proto or runtime change.
-    Tests: `go test ./agent/session -run TestResumeCommandIsWorkspaceScoped`.
-    Rollback: revert the comment and the single-content assertion; behavior is
-    unchanged. A structured field requires regenerating protos (blocked without
-    protoc; see Saker docs/03 §4.9).
+    caller (Saker `internal/aopexec/history_resume.go`) had to parse the
+    sentence. The field closes that: `Session.Command` writes the session id
+    into every result after the handler returns, and a rotating command has
+    already rotated, so the value is the continuation. The sentence keeps the
+    id for the console reader but is no longer a contract.
+    Tests: `go test ./agent/session -run TestResumeCommandIsWorkspaceScoped`
+    (asserts `session_id == rotated`); Saker pins its side with
+    `TestContinuationFromResultReadsTheStructuredField` and
+    `TestNativeCommandAcceptsResultReply`.
+    Rollback: drop the field from the proto and regenerate; revert the
+    `Session.Command` wrapper and the test assertions. No stored data change.
 ## Superseded patches
 
 These commits were on `saker/fixes` and are intentionally **not** carried after

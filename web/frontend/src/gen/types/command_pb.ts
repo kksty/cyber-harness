@@ -12,7 +12,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file types/command.proto.
  */
 export const file_types_command: GenFile = /*@__PURE__*/
-  fileDesc("ChN0eXBlcy9jb21tYW5kLnByb3RvEg1jeWJlci5jb21tYW5kIlAKC0NvbW1hbmRTcGVjEgwKBG5hbWUYASABKAkSDwoHYWxpYXNlcxgCIAMoCRINCgV1c2FnZRgDIAEoCRITCgtkZXNjcmlwdGlvbhgEIAEoCSI+Cg5Db21tYW5kQ2F0YWxvZxIsCghjb21tYW5kcxgBIAMoCzIaLmN5YmVyLmNvbW1hbmQuQ29tbWFuZFNwZWMiMgoOQ29tbWFuZFJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIMCgRsaW5lGAIgASgJImEKDUNvbW1hbmRSZXN1bHQSDwoHY29tbWFuZBgDIAEoCRIUCgxwcmVzZW50YXRpb24YBCABKAkSHQoHY29udGVudBgFIAMoCzIMLmFvcC5Db250ZW50SgQIARACSgQIAhADIkkKDkNvbW1hbmRSZWNlaXB0EhQKDG9wZXJhdGlvbl9pZBgBIAEoCRISCgpzZXNzaW9uX2lkGAIgASgJEg0KBXN0YXRlGAMgASgJIukBChZDb21tYW5kUHJvdG9jb2xNZXNzYWdlEjAKB3JlcXVlc3QYCiABKAsyHS5jeWJlci5jb21tYW5kLkNvbW1hbmRSZXF1ZXN0SAASLgoGcmVzdWx0GAsgASgLMhwuY3liZXIuY29tbWFuZC5Db21tYW5kUmVzdWx0SAASMAoHY2F0YWxvZxgMIAEoCzIdLmN5YmVyLmNvbW1hbmQuQ29tbWFuZENhdGFsb2dIABIwCgdyZWNlaXB0GA0gASgLMh0uY3liZXIuY29tbWFuZC5Db21tYW5kUmVjZWlwdEgAQgkKB21lc3NhZ2VCMVovZ2l0aHViLmNvbS9jaGFpbnJlYWN0b3JzL2N5YmVyL2NvcmUvdHlwZXM7dHlwZXNiBnByb3RvMw", [file_aop_content]);
+  fileDesc("ChN0eXBlcy9jb21tYW5kLnByb3RvEg1jeWJlci5jb21tYW5kIlAKC0NvbW1hbmRTcGVjEgwKBG5hbWUYASABKAkSDwoHYWxpYXNlcxgCIAMoCRINCgV1c2FnZRgDIAEoCRITCgtkZXNjcmlwdGlvbhgEIAEoCSI+Cg5Db21tYW5kQ2F0YWxvZxIsCghjb21tYW5kcxgBIAMoCzIaLmN5YmVyLmNvbW1hbmQuQ29tbWFuZFNwZWMiMgoOQ29tbWFuZFJlcXVlc3QSEgoKc2Vzc2lvbl9pZBgBIAEoCRIMCgRsaW5lGAIgASgJInUKDUNvbW1hbmRSZXN1bHQSDwoHY29tbWFuZBgDIAEoCRIUCgxwcmVzZW50YXRpb24YBCABKAkSHQoHY29udGVudBgFIAMoCzIMLmFvcC5Db250ZW50EhIKCnNlc3Npb25faWQYBiABKAlKBAgBEAJKBAgCEAMiSQoOQ29tbWFuZFJlY2VpcHQSFAoMb3BlcmF0aW9uX2lkGAEgASgJEhIKCnNlc3Npb25faWQYAiABKAkSDQoFc3RhdGUYAyABKAki6QEKFkNvbW1hbmRQcm90b2NvbE1lc3NhZ2USMAoHcmVxdWVzdBgKIAEoCzIdLmN5YmVyLmNvbW1hbmQuQ29tbWFuZFJlcXVlc3RIABIuCgZyZXN1bHQYCyABKAsyHC5jeWJlci5jb21tYW5kLkNvbW1hbmRSZXN1bHRIABIwCgdjYXRhbG9nGAwgASgLMh0uY3liZXIuY29tbWFuZC5Db21tYW5kQ2F0YWxvZ0gAEjAKB3JlY2VpcHQYDSABKAsyHS5jeWJlci5jb21tYW5kLkNvbW1hbmRSZWNlaXB0SABCCQoHbWVzc2FnZUIxWi9naXRodWIuY29tL2NoYWlucmVhY3RvcnMvY3liZXIvY29yZS90eXBlczt0eXBlc2IGcHJvdG8z", [file_aop_content]);
 
 /**
  * @generated from message cyber.command.CommandSpec
@@ -103,6 +103,16 @@ export type CommandResult = Message<"cyber.command.CommandResult"> & {
    * @generated from field: repeated aop.Content content = 5;
    */
   content: Content[];
+
+  /**
+   * The session this result belongs to. A rotating command (/clear, /compact,
+   * /resume) closes the session it ran on and reports its continuation here, so
+   * a remote caller learns which session to run the next turn on without
+   * parsing the human-readable content.
+   *
+   * @generated from field: string session_id = 6;
+   */
+  sessionId: string;
 };
 
 /**

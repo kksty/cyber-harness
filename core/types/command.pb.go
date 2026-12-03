@@ -187,10 +187,15 @@ func (x *CommandRequest) GetLine() string {
 }
 
 type CommandResult struct {
-	state         protoimpl.MessageState `protogen:"open.v1"`
-	Command       string                 `protobuf:"bytes,3,opt,name=command,proto3" json:"command,omitempty"`
-	Presentation  string                 `protobuf:"bytes,4,opt,name=presentation,proto3" json:"presentation,omitempty"`
-	Content       []*aop.Content         `protobuf:"bytes,5,rep,name=content,proto3" json:"content,omitempty"`
+	state        protoimpl.MessageState `protogen:"open.v1"`
+	Command      string                 `protobuf:"bytes,3,opt,name=command,proto3" json:"command,omitempty"`
+	Presentation string                 `protobuf:"bytes,4,opt,name=presentation,proto3" json:"presentation,omitempty"`
+	Content      []*aop.Content         `protobuf:"bytes,5,rep,name=content,proto3" json:"content,omitempty"`
+	// The session this result belongs to. A rotating command (/clear, /compact,
+	// /resume) closes the session it ran on and reports its continuation here, so
+	// a remote caller learns which session to run the next turn on without
+	// parsing the human-readable content.
+	SessionId     string `protobuf:"bytes,6,opt,name=session_id,json=sessionId,proto3" json:"session_id,omitempty"`
 	unknownFields protoimpl.UnknownFields
 	sizeCache     protoimpl.SizeCache
 }
@@ -244,6 +249,13 @@ func (x *CommandResult) GetContent() []*aop.Content {
 		return x.Content
 	}
 	return nil
+}
+
+func (x *CommandResult) GetSessionId() string {
+	if x != nil {
+		return x.SessionId
+	}
+	return ""
 }
 
 type CommandReceipt struct {
@@ -435,11 +447,13 @@ const file_types_command_proto_rawDesc = "" +
 	"\x0eCommandRequest\x12\x1d\n" +
 	"\n" +
 	"session_id\x18\x01 \x01(\tR\tsessionId\x12\x12\n" +
-	"\x04line\x18\x02 \x01(\tR\x04line\"\x81\x01\n" +
+	"\x04line\x18\x02 \x01(\tR\x04line\"\xa0\x01\n" +
 	"\rCommandResult\x12\x18\n" +
 	"\acommand\x18\x03 \x01(\tR\acommand\x12\"\n" +
 	"\fpresentation\x18\x04 \x01(\tR\fpresentation\x12&\n" +
-	"\acontent\x18\x05 \x03(\v2\f.aop.ContentR\acontentJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03\"h\n" +
+	"\acontent\x18\x05 \x03(\v2\f.aop.ContentR\acontent\x12\x1d\n" +
+	"\n" +
+	"session_id\x18\x06 \x01(\tR\tsessionIdJ\x04\b\x01\x10\x02J\x04\b\x02\x10\x03\"h\n" +
 	"\x0eCommandReceipt\x12!\n" +
 	"\foperation_id\x18\x01 \x01(\tR\voperationId\x12\x1d\n" +
 	"\n" +
