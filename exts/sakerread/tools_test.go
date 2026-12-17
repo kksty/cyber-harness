@@ -13,7 +13,7 @@ import (
 	coretool "github.com/chainreactors/cyber/core/tool"
 )
 
-// readToolNames is defined in tools.go: the six CLI read verbs are production
+// readToolNames is defined in tools.go: the seven CLI read verbs are production
 // knowledge (registration order and saker_help topics), not test-only data.
 // saker_help is not a read verb and is not part of that list.
 
@@ -34,7 +34,7 @@ func TestToolsExposeTheReadOnlyContract(t *testing.T) {
 		return processResult{stdout: "ok\n"}
 	}, time.Second)
 	total := 0
-	defer func() { t.Logf("six tool descriptions: %d bytes total", total) }()
+	defer func() { t.Logf("read tool descriptions: %d bytes total", total) }()
 
 	byName := toolsByName(t, tools)
 	if len(byName) != len(readToolNames) {
@@ -71,7 +71,7 @@ func TestToolsExposeTheReadOnlyContract(t *testing.T) {
 }
 
 // TestToolDescriptionsStateTheReadContractV2 pins the model-visible clauses
-// read-contract-v2 adds: the focus default layer, withheld/missing rows and the
+// read-contract-v2 adds (plus the later playbooks read contract): the focus default layer, withheld/missing rows and the
 // omitted-zero claim version, the facts page line and evidence window, blocked
 // continuation and atomic multi-id failure, changes fields/tx/reason, the
 // readiness total/notice/not_checked/verify_bytes split, board top-N vs limits
@@ -95,9 +95,9 @@ func TestToolDescriptionsStateTheReadContractV2(t *testing.T) {
 			"未裁剪不输出",
 			"limits 是服务端 top-N、不是显示裁剪",
 			"truncated=true 才是显示裁剪",
-			"完整枚举用 HTTP API /api/intents、/api/facts、/api/changes、/api/graph",
-			"/api/focus",
-			"/api/goals",
+			"完整枚举用 HTTP API $SAKER_BATTLE/intents、$SAKER_BATTLE/facts、$SAKER_BATTLE/changes、$SAKER_BATTLE/graph",
+			"$SAKER_BATTLE/focus",
+			"$SAKER_BATTLE/goals",
 			"saker_facts/saker_changes/saker_focus",
 		},
 		wakeToolName: {
@@ -154,6 +154,30 @@ func TestToolDescriptionsStateTheReadContractV2(t *testing.T) {
 			"历史版本只供核对当时依据，不构成本轮当前前提；核验记录仍只有操作员可读",
 			"next_offset",
 		},
+		playbooksToolName: {
+			"不带 id 为列表",
+			"按该意图召回候选",
+			"完整知识表",
+			"id 模式按 id 读取单条详情",
+			"列表首行固定 type=page",
+			"when（最多 400 字符，裁剪时 when_truncated=true）",
+			"status 是读面派生的 confirmed/candidate/retired",
+			"source_changed/content_changed",
+			"召回行给 id、status、title、when、outcome、score、match、missing_tags、supporting_facts",
+			"type=playbook",
+			"type=playbook_source",
+			"from_facts=id 或 id@断言版本",
+			"来源事实用 saker_facts 按 id 读当前断言与证据",
+			"type=playbook_doc",
+			"doc_offset",
+			"doc_limit",
+			"next_offset",
+			"首次读正文不要传 doc_limit",
+			"续读时把上一页 next_offset 原样填进 doc_offset",
+			"content_version",
+			"历史经验",
+			"has_more=false 时忽略 next_cursor（可能仍是 watermark）",
+		},
 		changesToolName: {
 			"当前窗口（epoch、seq、pending）",
 			"fields（逗号分隔的改动字段名）、tx（事务）、reason（原因）",
@@ -168,9 +192,9 @@ func TestToolDescriptionsStateTheReadContractV2(t *testing.T) {
 			"首行 readiness 给 intent、target_entity_refs、premises（前提总数）",
 			"顶部 notice 说明无分页/游标",
 			"truncated=true 或 dropped>0",
-			"改用 HTTP GET /api/intents/<id>/readiness 读全部前提",
+			"改用项目面 HTTP GET $SAKER_BATTLE/intents/<id>/readiness 读全部前提",
 			"integrity=not_checked 表示未校验（不是通过）",
-			"HTTP ?verify_bytes=1",
+			"字节校验用该地址加 ?verify_bytes=1",
 			"claim_version 为 0 或未知省略",
 			"premise_out_of_scope=true 仅跨目标前提",
 			"evidence（已登记证据数）",
@@ -213,7 +237,7 @@ func TestToolDescriptionsPinTheReadContractClarifications(t *testing.T) {
 		boardToolName: {
 			"counts 的 goals 行给 total/met/closed/open/needs_review（open=total-met-closed，needs_review 为账本真实总数，不是截断列表长度）",
 			"list 取 open/stopped/waiting/running/done/frontier/findings/notes/goals.open/goals.needs_review",
-			"/api/focus 与 /api/goals",
+			"$SAKER_BATTLE/focus 与 $SAKER_BATTLE/goals",
 			"board 的 fact/intent 行只是索引，不含正文；摘要、claim_form、applies_to、source_ref 等用 saker_facts 或相应 API 读",
 		},
 		focusToolName: {
@@ -264,7 +288,7 @@ func TestToolDescriptionsPinTheReadContractClarifications(t *testing.T) {
 	}
 }
 
-// fullDescriptionBaseline pins the six full-mode descriptions to the exact
+// fullDescriptionBaseline pins the seven full-mode descriptions to the exact
 // bytes the model sees (read-contract-v2 plus the goal/declared-evidence/focus/
 // review/version clarifications; previously harness 3c6b2060). The default arm
 // of the A/B must not move: SAKER_READ_HELP unset or any value other than
@@ -276,15 +300,16 @@ var fullDescriptionBaseline = []struct {
 	bytes  int
 	sha256 string
 }{
-	{boardToolName, 1708, "aa6874187d9cf6b4447ee1a7acfe71792f6b677c89de05107125a0bb6a22416c"},
+	{boardToolName, 1762, "467ba9b4f1f583de8cb48581f627fce070abba4daa675a61cc9eea487372b5be"},
 	{wakeToolName, 1240, "155cacaa264c8f552d66acb0cba786c5c95b070e1d5a85f4a24b88f10e89685c"},
 	{focusToolName, 2156, "376261fb36bd0d90ad9c897ec28bf3ab73e239a0ba0f40e0f4aeff4aa246e49d"},
-	{factsToolName, 6461, "02c415a62cb999b79538fc162d1875c3b9d13b8f4c15788ee5a6814c422194fa"},
+	{factsToolName, 6456, "9efbcb9e4f9a022b3a56872f8f445c63bcb919c64e615ace57bd42ea6dde9d61"},
 	{changesToolName, 1431, "664d71033697097253b1191b8218b41d87df6978d7ebf9d2bfbd5d9f6af7ce21"},
-	{readinessToolName, 2096, "43b9d2b46bfd993f33193f92ebdbc2b9e6541d6ca5d0558f720f804825d6b9e2"},
+	{readinessToolName, 2121, "eb29d14ab094f54f5bddd63101391791ad16e3d265a772896a9aee39c5ce7a27"},
+	{playbooksToolName, 2880, "41ec530d66ebbd4aa498b0bac3256134a80c1f7b2d19ed387205bb49eb3473db"},
 }
 
-// The default surface is the A arm of the A/B: six read tools, no saker_help,
+// The default surface is the A arm of the A/B: seven read tools, no saker_help,
 // and the full descriptions recorded above byte for byte.
 func TestFullModeDescriptionsMatchTheBaseline(t *testing.T) {
 	byName := toolsByName(t, newTools(nil, time.Second))
@@ -330,8 +355,8 @@ func TestNewToolsStaysFullWhenEnvIsLayered(t *testing.T) {
 	}
 }
 
-// Layered mode is the B arm: seven tools, only saker_facts gets the short
-// resident contract, the other five descriptions stay identical, the facts
+// Layered mode is the B arm: the tools plus saker_help; only saker_facts gets
+// the short resident contract, the other descriptions stay identical, the facts
 // schema is untouched, and the new saker_help carries a short description.
 func TestLayeredModeShortensOnlyFactsAndAddsHelp(t *testing.T) {
 	full := toolsByName(t, newTools(nil, time.Second))
@@ -507,6 +532,10 @@ func TestArgumentsMapToReadVerbFlags(t *testing.T) {
 		{"facts claim version", factsToolName, `{"ids":["f_1"],"claim_version":1}`, []string{"facts", "--ids", "f_1", "--claim-version", "1"}},
 		{"facts record version", factsToolName, `{"ids":["f_1"],"record_version":3}`, []string{"facts", "--ids", "f_1", "--record-version", "3"}},
 		{"facts version with doc window", factsToolName, `{"ids":["f_1"],"claim_version":2,"doc_offset":0}`, []string{"facts", "--ids", "f_1", "--doc-offset", "0", "--claim-version", "2"}},
+		{"playbooks defaults", playbooksToolName, `{}`, []string{"playbooks"}},
+		{"playbooks table filters", playbooksToolName, `{"q":"redis","tag":"auth","status":"candidate","archived":"include","limit":3,"cursor":"c"}`, []string{"playbooks", "--q", "redis", "--tag", "auth", "--status", "candidate", "--archived", "include", "--limit", "3", "--cursor", "c"}},
+		{"playbooks recall", playbooksToolName, `{"intent":"in_1","q":"redis","limit":3,"cursor":"c"}`, []string{"playbooks", "--intent", "in_1", "--q", "redis", "--limit", "3", "--cursor", "c"}},
+		{"playbooks detail windows", playbooksToolName, `{"id":"pb_1","doc_offset":0,"doc_limit":500}`, []string{"playbooks", "--id", "pb_1", "--doc-offset", "0", "--doc-limit", "500"}},
 		{"changes defaults", changesToolName, `{}`, []string{"changes"}},
 		{"changes since", changesToolName, `{"since":10}`, []string{"changes", "--since", "10"}},
 		{"changes explicit zero since", changesToolName, `{"since":0}`, []string{"changes", "--since", "0"}},
@@ -571,6 +600,16 @@ func TestInvalidArgumentsAreRejectedBeforeRunningTheCLI(t *testing.T) {
 		{"zero record version", factsToolName, `{"ids":["f_1"],"record_version":0}`, "必须是从 1 开始的整数"},
 		{"negative claim version", factsToolName, `{"ids":["f_1"],"claim_version":-1}`, "参数 JSON 无效"},
 		{"negative record version", factsToolName, `{"ids":["f_1"],"record_version":-1}`, "参数 JSON 无效"},
+		{"playbooks doc window needs id", playbooksToolName, `{"doc_offset":0}`, "只能与 id 一起使用"},
+		{"playbooks doc limit needs id", playbooksToolName, `{"doc_limit":5}`, "只能与 id 一起使用"},
+		{"playbooks negative doc offset", playbooksToolName, `{"id":"pb_1","doc_offset":-1}`, "doc_offset 必须是非负整数"},
+		{"playbooks negative doc limit", playbooksToolName, `{"id":"pb_1","doc_limit":-2}`, "doc_limit 必须是非负整数"},
+		{"playbooks negative limit", playbooksToolName, `{"limit":-1}`, "limit 必须是非负整数"},
+		{"playbooks id plus list field", playbooksToolName, `{"id":"pb_1","archived":"exclude"}`, "不能同时给列表参数"},
+		{"playbooks id plus q", playbooksToolName, `{"id":"pb_1","q":"redis"}`, "不能同时给列表参数"},
+		{"playbooks recall plus table filter", playbooksToolName, `{"intent":"in_1","status":"candidate"}`, "召回模式不使用"},
+		{"playbooks invalid status", playbooksToolName, `{"status":"unknown"}`, "status 只能是"},
+		{"playbooks invalid archived", playbooksToolName, `{"archived":"maybe"}`, "archived 只能是"},
 		{"malformed json", factsToolName, `{`, "参数 JSON 无效"},
 		{"trailing content", factsToolName, `{} {}`, "多余内容"},
 		{"negative since", changesToolName, `{"since":-1}`, "参数 JSON 无效"},

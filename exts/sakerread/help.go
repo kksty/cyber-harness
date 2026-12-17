@@ -41,10 +41,10 @@ func currentReadHelpMode() readHelpMode {
 // this binary already carries; it does not call the CLI or read any ledger. It
 // names the edge cases where the resident short contract is not enough, so the
 // model has a concrete reason to look up the full one.
-const helpToolDescription = "查看 Saker 只读工具的完整契约（用途、参数、输出与续读）。只读本地：只返回契约文本，不调用 Saker CLI、不读取账本，也不依赖 Saker 环境。遇到 blocked、跨页版本变化、多 id 预览、错误等边界或不确定怎么续读时，先查对应 topic。topic 必填，可选值：board、wake、focus、facts、changes、readiness。"
+const helpToolDescription = "查看 Saker 只读工具的完整契约（用途、参数、输出与续读）。只读本地：只返回文本，不调用 Saker CLI、不读取账本，也不依赖环境。遇 blocked、跨页版本变化、多 id 预览、错误等边界或不确定怎么续读时，先查对应 topic。topic 必填，可选值：board、wake、focus、facts、changes、readiness、playbooks。"
 
 type helpArgs struct {
-	Topic string `json:"topic" jsonschema:"description=要查看完整契约的读工具 topic,enum=board,enum=wake,enum=focus,enum=facts,enum=changes,enum=readiness"`
+	Topic string `json:"topic" jsonschema:"description=要查看完整契约的读工具 topic,enum=board,enum=wake,enum=focus,enum=facts,enum=changes,enum=readiness,enum=playbooks"`
 }
 
 // helpTool serves the full contract of one read tool from the same description
@@ -101,6 +101,8 @@ func readToolContract(topic string) (string, bool) {
 		return changesToolDescription, true
 	case readinessTopic:
 		return readinessToolDescription, true
+	case playbooksTopic:
+		return playbooksToolDescription, true
 	default:
 		return "", false
 	}

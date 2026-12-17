@@ -38,7 +38,7 @@ func TestReadHelpModeFromEnvSelectsLayeredOnlyForExactValue(t *testing.T) {
 
 // saker_help is a short local lookup: its description says it only returns
 // contracts, does not call the CLI or read the ledger, and lists the topics;
-// its schema requires topic and enumerates the six valid values.
+// its schema requires topic and enumerates the seven valid values.
 func TestHelpToolDefinitionListsRequiredTopicAndTopics(t *testing.T) {
 	help := newHelpTool()
 	definition := help.Definition()
@@ -51,7 +51,7 @@ func TestHelpToolDefinitionListsRequiredTopicAndTopics(t *testing.T) {
 	if len(help.Description()) >= 400 {
 		t.Errorf("saker_help description is %d bytes; it should stay short", len(help.Description()))
 	}
-	for _, want := range []string{"完整契约", "只读", "不调用 Saker CLI", "不读取账本", "blocked", "先查", "topic 必填", "board、wake、focus、facts、changes、readiness"} {
+	for _, want := range []string{"完整契约", "只读", "不调用 Saker CLI", "不读取账本", "blocked", "先查", "topic 必填", "board、wake、focus、facts、changes、readiness、playbooks"} {
 		if !strings.Contains(help.Description(), want) {
 			t.Errorf("saker_help description is missing %q: %q", want, help.Description())
 		}
@@ -89,8 +89,8 @@ func TestHelpToolDefinitionListsRequiredTopicAndTopics(t *testing.T) {
 }
 
 // Every valid topic must return the exact full-mode description of that tool:
-// facts is byte-for-byte the same long text the full arm carries, and the other
-// five match their own descriptions too. The lookup runs locally: no CLI call,
+// facts is byte-for-byte the same long text the full arm carries, and every
+// other tool matches its own description too. The lookup runs locally: no CLI call,
 // no SAKER_BIN and no SAKER_AUTH are needed, and the auth value never leaks.
 func TestHelpReturnsTheFullContractOfEveryReadTool(t *testing.T) {
 	calls := 0
@@ -163,7 +163,7 @@ func TestHelpFactsTopicEqualsFullFactsDescription(t *testing.T) {
 // the valid topics; it must never look like an empty or successful contract,
 // and the local lookup must not run the CLI or leak the auth value.
 func TestHelpRejectsInvalidTopicsAndArguments(t *testing.T) {
-	allTopics := "可选值：board、wake、focus、facts、changes、readiness"
+	allTopics := "可选值：board、wake、focus、facts、changes、readiness、playbooks"
 	cases := []struct {
 		name      string
 		arguments string

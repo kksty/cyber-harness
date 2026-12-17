@@ -41,9 +41,9 @@ func loadSakerReadToolSurface(t *testing.T) (coretool.Executor, map[string]strin
 
 // The extension must mount through the ordinary tool registry used by agent
 // sessions, not just expose constructors in the package. With SAKER_READ_HELP
-// unset/empty (the default) it registers exactly the six read tools, no help
+// unset/empty (the default) it registers exactly the read tools, no help
 // tool, and the full facts description.
-func TestExtensionRegistersTheSixToolsByDefault(t *testing.T) {
+func TestExtensionRegistersAllReadToolsByDefault(t *testing.T) {
 	// Isolate the test from an ambient SAKER_READ_HELP value so the default
 	// surface is always what is asserted here.
 	t.Setenv(readHelpEnvKey, "")
@@ -85,7 +85,7 @@ func TestExtensionRegistersTheSixToolsByDefault(t *testing.T) {
 }
 
 // SAKER_READ_HELP=layered is read when the extension loads: saker_facts gets
-// the short resident contract, saker_help is mounted, the other five
+// the short resident contract, saker_help is mounted, the other
 // descriptions stay full, and the help lookup works through the real tool
 // registry without any Saker environment.
 func TestExtensionLayeredModeAddsHelpAndShortFacts(t *testing.T) {

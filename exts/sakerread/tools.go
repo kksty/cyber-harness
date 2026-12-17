@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -25,6 +26,7 @@ const (
 	factsTopic     = "facts"
 	changesTopic   = "changes"
 	readinessTopic = "readiness"
+	playbooksTopic = "playbooks"
 
 	boardToolName     = sakerToolPrefix + boardTopic
 	wakeToolName      = sakerToolPrefix + wakeTopic
@@ -32,22 +34,23 @@ const (
 	factsToolName     = sakerToolPrefix + factsTopic
 	changesToolName   = sakerToolPrefix + changesTopic
 	readinessToolName = sakerToolPrefix + readinessTopic
+	playbooksToolName = sakerToolPrefix + playbooksTopic
 
 	helpToolName = "saker_help"
 )
 
-// readToolNames lists the six Saker read-only CLI verbs in registration order.
+// readToolNames lists the seven Saker read-only CLI verbs in registration order.
 // saker_help is deliberately not in this list: it is a local contract lookup
 // that never runs the CLI or reads the ledger, and it is registered only in
 // layered mode.
 var readToolNames = []string{
-	boardToolName, wakeToolName, focusToolName, factsToolName, changesToolName, readinessToolName,
+	boardToolName, wakeToolName, focusToolName, factsToolName, changesToolName, readinessToolName, playbooksToolName,
 }
 
-// readToolTopics are the six saker_help topic values in fixed order; each is
+// readToolTopics are the seven saker_help topic values in fixed order; each is
 // the read tool name without the saker_ prefix.
 var readToolTopics = []string{
-	boardTopic, wakeTopic, focusTopic, factsTopic, changesTopic, readinessTopic,
+	boardTopic, wakeTopic, focusTopic, factsTopic, changesTopic, readinessTopic, playbooksTopic,
 }
 
 // The output guides are shared so every tool states the same trailer contract
@@ -66,6 +69,8 @@ const (
 
 	factsOutputGuide = "返回 Saker 只读 CLI 文本：每行 type=…，末尾固定四行 trailer：truncated=…、dropped=…、has_more=…、next_cursor=…。truncated/dropped 是显示预算裁剪，has_more/next_cursor 是服务端分页：列表模式 truncated=true 时 next_cursor 为空、换小 limit 重试；未截断且 has_more=true 时 next_cursor 原样给 cursor；has_more=false 时忽略 next_cursor（可能仍是 watermark）。ids 模式无服务端分页（has_more=false、next_cursor 为空）。"
 
+	playbooksOutputGuide = "返回 Saker 只读 CLI 文本：每行 type=…，末尾固定四行 trailer：truncated=…、dropped=…、has_more=…、next_cursor=…。列表模式 truncated=true 时 next_cursor 为空、保持其他参数换小 limit 重试；未截断且 has_more=true 时 next_cursor 原样给 cursor；has_more=false 时忽略 next_cursor（可能仍是 watermark）。id 模式无服务端分页（has_more=false、next_cursor 为空），正文按 next_offset 续读；首次读正文不要传 doc_limit，续读时把上一页 next_offset 原样填进 doc_offset，不要自行估算或用逐小段试探。"
+
 	errorGuide = "非 0 退出返回错误文本（含退出码与 CLI stderr 原因）；缺 Saker 环境、超时或取消也返回明确错误文本，不要当成空结果。仅 Saker 会话可用。"
 )
 
@@ -74,7 +79,7 @@ const (
 		nonPagedOutputGuide +
 		"首部 project 含 generated_at；counts 的 goals 行给 total/met/closed/open/needs_review（open=total-met-closed，needs_review 为账本真实总数，不是截断列表长度）；counts 后按可用性给 capacity（free 未设上限时省略）、coordination、run_attention、progress；随后列表行，frontier 另含 premise_out_of_scope、eval_pass（有判定才出现）、eval_reason、last_stop、declared。" +
 		"列表是服务端有界摘要：done 最多 10 行、其余每类最多 20 行；被裁剪的列表输出 type=limits list=<list> shown=<n> total=<m> cut=true，list 取 open/stopped/waiting/running/done/frontier/findings/notes/goals.open/goals.needs_review（未裁剪不输出）。limits 是服务端 top-N、不是显示裁剪，truncated=true 才是显示裁剪。" +
-		"看到 limits 或 truncated 时不要当作全部：完整枚举用 HTTP API /api/intents、/api/facts、/api/changes、/api/graph（limit/cursor 分页）、/api/focus 与 /api/goals；明细续读 saker_facts/saker_changes/saker_focus。board 的 fact/intent 行只是索引，不含正文；摘要、claim_form、applies_to、source_ref 等用 saker_facts 或相应 API 读。" +
+		"看到 limits 或 truncated 时不要当作全部：完整枚举用 HTTP API $SAKER_BATTLE/intents、$SAKER_BATTLE/facts、$SAKER_BATTLE/changes、$SAKER_BATTLE/graph（limit/cursor 分页）、$SAKER_BATTLE/focus 与 $SAKER_BATTLE/goals；明细续读 saker_facts/saker_changes/saker_focus。board 的 fact/intent 行只是索引，不含正文；摘要、claim_form、applies_to、source_ref 等用 saker_facts 或相应 API 读。" +
 		errorGuide
 
 	wakeToolDescription = "读取 Saker 唤醒摘要：一次返回 board、focus、readiness 三段（以 ## board/focus/readiness 分段）。只读，本身不分页（无 limit/cursor）；intent 可选，省略用 SAKER_SELF；无 SAKER_SELF 时 focus/readiness 段给跳过提示。focus 段是默认焦点层（hot+warm，不含 cold；要看 cold 用 saker_focus layer=cold）；readiness 段同 saker_readiness（含顶部 notice；native 不校验原件字节，需校验用 HTTP ?verify_bytes=1）。" +
@@ -88,7 +93,7 @@ const (
 
 	factsToolDescription = "读取 Saker 事实（只读）。不带 ids 时列表（q、kind、intent 过滤，limit、cursor 分页）；带 ids 时按 id 读详情（fact_meta 元数据、fact_doc 正文、fact_evidence 证据 id）；ids 模式忽略列表参数，trailer 的 has_more=false、next_cursor 为空。单 id 详情用 doc_offset/doc_limit（正文字节窗口）、evidence_offset/evidence_limit（证据 id 窗口）。" +
 		"ids 模式可按显式版本读历史：加 claim_version（断言版本）或 record_version（记录/行版本），两者互斥且只允许恰好一个 ids；0、负数、非整数或同时给会报错。省略或给当前版本时仍走当前投影：会话对当前已撤回/更正的记录仍返回 withheld，不展示正文；claim_version 小于当前断言时读该断言在历史中的最后一行（含当时标题等），record_version 小于当前记录时读该精确记录行（可读当前断言被撤回/更正前的正文）。历史结果先输出 type=fact_version 行（fact、historical、selection、claim_version、record_version、current_claim_version、current_record_version、claim_hash；给了哪个选择器就带对应的 requested_*），再给所选版本的 fact/evidence 与原有详情；selected 的 claim_version/record_version 不是 current_*。历史行按原值返回，不回退当前、不用当前改写；未知版本 404 并说明，不把当前值填进未知。历史版本只供核对当时依据，不构成本轮当前前提；核验记录仍只有操作员可读。" +
-		"列表首行固定 type=page，给 scope=facts、q/kind/intent、total、epoch、seq（零结果也输出，total=0）。列表行带 claim_version（断言版本）；summary 最多 80 字符，裁剪时 summary_truncated=true；列表行与详情头另给 confidence_state（not_recorded|declared|legacy_unrecorded）、proof 与 proof_state。ids 详情头在 claim_version 旁另给 record_version（当前记录/行修订版本；取 /api/facts/{id} 顶层 version，不是快照 epoch/seq，也不是 claim_version）。可见的列表行与详情 head（含多 id 预览）的 evidence 是已登记证据数；若该行保留未确认全部登记的可解析文件声明路径集合（不含缺失文件/URL/artifact 引用），另给 declared_evidence=N（保留的声明原件数，不是未登记数、也不是完整声明集合；其中可能已有登记项）、evidence_incomplete=true 与 evidence_note（具体未登记项账本未记录，无法确定）；列表/详情头不返回声明路径或正文，未登记证据不进入证据窗口。evidence=0 且有 declared_evidence 不是「没有证据」；不要用 evidence 与 declared_evidence 相减推断未登记数量；声明原件未登记完可能尚未收口或保全失败。缺失文件、URL、artifact 等无已登记原件的引用另给 refs_count=N 与 refs=<逗号分隔的 file:<locator>|url:<locator>|artifact:<locator>，按 wire 顺序；连接后超过 400 字符时截断并给 refs_truncated=true（refs_count 仍为全量）；无 refs 不输出；withheld 行不输出 refs，未遮罩的 withdrawn 行（操作员/显式历史读）仍按其 refs 输出；refs 不计入 evidence，不是「没有证据」，也不是完整保全的证明。列表行与详情头的 withdrawn、confidence_state、proof_state 以读投影为准，旧投影缺这些字段才回退派生；withdrawn=true 而投影没有 withdrawn_at 时留空，不推断时间。续读以 has_more 为准：has_more=false 时忽略 next_cursor（可能仍是 watermark），不要续读。" +
+		"列表首行固定 type=page，给 scope=facts、q/kind/intent、total、epoch、seq（零结果也输出，total=0）。列表行带 claim_version（断言版本）；summary 最多 80 字符，裁剪时 summary_truncated=true；列表行与详情头另给 confidence_state（not_recorded|declared|legacy_unrecorded）、proof 与 proof_state。ids 详情头在 claim_version 旁另给 record_version（当前记录/行修订版本；取事实详情顶层 version，不是快照 epoch/seq，也不是 claim_version）。可见的列表行与详情 head（含多 id 预览）的 evidence 是已登记证据数；若该行保留未确认全部登记的可解析文件声明路径集合（不含缺失文件/URL/artifact 引用），另给 declared_evidence=N（保留的声明原件数，不是未登记数、也不是完整声明集合；其中可能已有登记项）、evidence_incomplete=true 与 evidence_note（具体未登记项账本未记录，无法确定）；列表/详情头不返回声明路径或正文，未登记证据不进入证据窗口。evidence=0 且有 declared_evidence 不是「没有证据」；不要用 evidence 与 declared_evidence 相减推断未登记数量；声明原件未登记完可能尚未收口或保全失败。缺失文件、URL、artifact 等无已登记原件的引用另给 refs_count=N 与 refs=<逗号分隔的 file:<locator>|url:<locator>|artifact:<locator>，按 wire 顺序；连接后超过 400 字符时截断并给 refs_truncated=true（refs_count 仍为全量）；无 refs 不输出；withheld 行不输出 refs，未遮罩的 withdrawn 行（操作员/显式历史读）仍按其 refs 输出；refs 不计入 evidence，不是「没有证据」，也不是完整保全的证明。列表行与详情头的 withdrawn、confidence_state、proof_state 以读投影为准，旧投影缺这些字段才回退派生；withdrawn=true 而投影没有 withdrawn_at 时留空，不推断时间。续读以 has_more 为准：has_more=false 时忽略 next_cursor（可能仍是 watermark），不要续读。" +
 		"单个 id 默认自动分页到预算内：按 next_offset 传 doc_offset 或 evidence_offset；只带 doc 返回正文窗口、只带 evidence 返回证据窗口，同给时都返回；元数据与 fact_meta 始终返回；offset/next_offset 分别是正文（已归一换行/制表符）字节偏移与证据 id 条数偏移，limit 是上限。fact_meta 给完整摘要（最多 400 字符，裁剪时 summary_truncated=true）、claim_form 空=未声明（不默认 observation）、applies_to（kind:value 或空）、entity_ref、observed_at/effective_at（空=未提供）、source_ref、severity、tags；时间为空不是 0 或当前时间。fact_meta 在 refs 非空时末尾追加同一组 refs_count/refs/refs_truncated（列表行同口径）。" +
 		"显式传任一 evidence 参数时，fact_evidence 后给 type=evidence 行（证据元数据；当前会话不可见时 unavailable=true，不暴露隐藏原件）；放不下时 type=notice 说明只给部分证据，改用更小 evidence 窗口或 HTTP；默认自动页只给证据 id。" +
 		"单条证据超预算时 fact_evidence 带 blocked=true、has_more=true、next_offset 为空：该阻塞证据未展示，需 HTTP 或读原件；若 offset+1 后还有证据，用 evidence_offset=<offset+1> 续读，不要循环同一 offset；没有后续则不再续读。" +
@@ -104,7 +109,14 @@ const (
 
 	readinessToolDescription = "读取 Saker 当前意图的前提就绪情况：每个 premise 的状态、完整性与原因。只读，不分页；intent 可选，省略用 SAKER_SELF。" +
 		nonPagedOutputGuide +
-		"首行 readiness 给 intent、target_entity_refs、premises（前提总数）；随后顶部 notice 说明无分页/游标：truncated=true 或 dropped>0 时内容不完整，不要据此断言全部前提，改用 HTTP GET /api/intents/<id>/readiness 读全部前提。native 不校验原件字节：带已登记证据时 integrity=not_checked 表示未校验（不是通过），字节校验用 HTTP ?verify_bytes=1 或读原件。premise 行给 id、status、integrity、evidence（已登记证据数）、title、observed_at/effective_at、entity_ref、scope、reason、notice；claim_version 为 0 或未知省略，premise_out_of_scope=true 仅跨目标前提；若保留未确认全部登记的可解析文件声明路径集合（不含缺失文件/URL/artifact 引用），另给 declared_evidence=N（保留的声明原件数，不是未登记数、也不是完整声明集合；其中可能已有登记项）、evidence_incomplete=true、evidence_note（具体未登记项账本未记录，无法确定；可能尚未收口或保全失败）；未确认保全的声明不计入 integrity 通过；recorded 行有缺失文件/URL/artifact 等无原件引用时给 refs_count/refs/refs_truncated（同 facts 口径：逗号分隔 file:/url:/artifact:，400 字符截断；不计入 evidence；withdrawn/missing 行不输出）；review_id/verifier_run 仅在当前断言存在有效通过核验时出现，缺失不等于未核验或未通过，这里只给核验引用，不提供核验正文。" +
+		"首行 readiness 给 intent、target_entity_refs、premises（前提总数）；随后顶部 notice 说明无分页/游标：truncated=true 或 dropped>0 时内容不完整，不要据此断言全部前提，改用项目面 HTTP GET $SAKER_BATTLE/intents/<id>/readiness 读全部前提。native 不校验原件字节：带已登记证据时 integrity=not_checked 表示未校验（不是通过），字节校验用该地址加 ?verify_bytes=1 或读原件。premise 行给 id、status、integrity、evidence（已登记证据数）、title、observed_at/effective_at、entity_ref、scope、reason、notice；claim_version 为 0 或未知省略，premise_out_of_scope=true 仅跨目标前提；若保留未确认全部登记的可解析文件声明路径集合（不含缺失文件/URL/artifact 引用），另给 declared_evidence=N（保留的声明原件数，不是未登记数、也不是完整声明集合；其中可能已有登记项）、evidence_incomplete=true、evidence_note（具体未登记项账本未记录，无法确定；可能尚未收口或保全失败）；未确认保全的声明不计入 integrity 通过；recorded 行有缺失文件/URL/artifact 等无原件引用时给 refs_count/refs/refs_truncated（同 facts 口径：逗号分隔 file:/url:/artifact:，400 字符截断；不计入 evidence；withdrawn/missing 行不输出）；review_id/verifier_run 仅在当前断言存在有效通过核验时出现，缺失不等于未核验或未通过，这里只给核验引用，不提供核验正文。" +
+		errorGuide
+
+	playbooksToolDescription = "读取 Saker 战场知识（打法，只读）。不带 id 为列表：带 intent 时按该意图召回候选（不含 archived、retired、dead_end），可选 q、limit、cursor；不带 intent 时读完整知识表，可选 q、tag、status（confirmed|candidate|retired）、archived（exclude|include|only，缺省 exclude）、limit、cursor。id 模式按 id 读取单条详情，与列表参数互斥；列表行只是索引，正文和来源用 id 读。" +
+		playbooksOutputGuide +
+		"列表首行固定 type=page，给 scope=playbooks、mode=table|recall、过滤条件、total、epoch、seq（零结果也输出，total=0）。知识表行给 id、status、archived、title、when（最多 400 字符，裁剪时 when_truncated=true）、outcome、origin、intent_id、updated_at、content_version、tags、source_changed/content_changed；召回行给 id、status、title、when、outcome、score、match、missing_tags、supporting_facts。status 是读面派生的 confirmed/candidate/retired；source_changed/content_changed 为 true 表示原确认不再被当前来源/内容支持。" +
+		"id 详情给 type=playbook（知识文本与标签、intent_id、updated_at、content_version、tags、required_tags）、type=playbook_source（from_facts=id 或 id@断言版本，不带 @ 表示未绑定；from_facts_count/from_facts_truncated；source_changed/content_changed 及 source_change/content_change；来源事实用 saker_facts 按 id 读当前断言与证据）、type=playbook_doc（bytes/offset/returned/has_more/next_offset/doc）。标签、来源与变化原因被裁剪时随对应 *_truncated；结构化 pattern、确认/整理历史不在本读面。正文是归一换行/制表符后的字节窗口；单 id 默认自动装页到预算内，按 next_offset 传 doc_offset 续读，doc_limit 省略或 0 自动适配预算；续读核对 content_version，变化从 offset=0 重读，不拼接跨内容窗口。正文未展示不是空正文；notice 给续读偏移。" +
+		"打法正文和来源是历史经验，不是本轮已确认事实、不是当前前提或证据，读取后按现场核对。" +
 		errorGuide
 )
 
@@ -167,6 +179,19 @@ type readinessArgs struct {
 	Intent string `json:"intent,omitempty" jsonschema:"description=意图 id；省略时用当前会话意图（SAKER_SELF）"`
 }
 
+type playbooksArgs struct {
+	ID        string `json:"id,omitempty" jsonschema:"description=单条打法 id；传入时按该条读取详情，与列表参数互斥"`
+	Intent    string `json:"intent,omitempty" jsonschema:"description=召回意图 id；非空时按该意图召回候选（不使用 tag/status/archived）；省略时读完整知识表"`
+	Q         string `json:"q,omitempty" jsonschema:"description=关键词过滤"`
+	Tag       string `json:"tag,omitempty" jsonschema:"description=标签过滤（仅知识表模式）"`
+	Status    string `json:"status,omitempty" jsonschema:"description=知识表状态过滤；省略为全部,enum=confirmed,enum=candidate,enum=retired"`
+	Archived  string `json:"archived,omitempty" jsonschema:"description=知识表归档过滤；省略为 exclude,enum=exclude,enum=include,enum=only"`
+	Limit     int    `json:"limit,omitempty" jsonschema:"description=每页条数（正整数）；省略或 0 用 CLI 默认页大小"`
+	Cursor    string `json:"cursor,omitempty" jsonschema:"description=上一页的 next_cursor，原样传回以续读下一页；仅 has_more=true 时续读，has_more=false 时忽略"`
+	DocOffset *int   `json:"doc_offset,omitempty" jsonschema:"description=单个 id 的正文起始字节偏移；续读时原样填上一页 next_offset，不要自行估算；首次省略；元数据、来源与标签仍返回，只改变正文窗口"`
+	DocLimit  *int   `json:"doc_limit,omitempty" jsonschema:"description=单个 id 本次返回正文字节上限（非负整数；通常省略，0 表示按页面预算自动；实际可能更小）"`
+}
+
 // cliTool is one Saker read verb exposed as a model tool. Arguments are decoded
 // strictly into the verb's own struct, then mapped to flags; execution happens
 // at the shared executor boundary.
@@ -199,10 +224,10 @@ func newTools(run commandRunner, timeout time.Duration) []coretool.Tool {
 }
 
 // newToolsForMode builds the model-facing read surface for one help mode. Full
-// keeps the six long descriptions unchanged; layered swaps only saker_facts to
-// the short resident contract and appends the local saker_help lookup. The
-// other five tools describe the same contract in both modes so an A/B run
-// isolates how the facts contract is delivered.
+// keeps every long description unchanged; layered swaps only saker_facts to the
+// short resident contract and appends the local saker_help lookup. All other
+// tools describe the same contract in both modes so an A/B run isolates how the
+// facts contract is delivered.
 func newToolsForMode(run commandRunner, timeout time.Duration, mode readHelpMode) []coretool.Tool {
 	exec := newExecutor(run, timeout)
 	layered := mode == readHelpModeLayered
@@ -217,6 +242,7 @@ func newToolsForMode(run commandRunner, timeout time.Duration, mode readHelpMode
 		newTool(factsToolName, factsDescription, factsTopic, factsArgs{}, factsFlags, exec),
 		newTool(changesToolName, changesToolDescription, changesTopic, changesArgs{}, changesFlags, exec),
 		newTool(readinessToolName, readinessToolDescription, readinessTopic, readinessArgs{}, readinessFlags, exec),
+		newTool(playbooksToolName, playbooksToolDescription, playbooksTopic, playbooksArgs{}, playbooksFlags, exec),
 	}
 	if layered {
 		tools = append(tools, newHelpTool())
@@ -431,6 +457,108 @@ func readinessFlags(arguments string) ([]string, error) {
 	var flags []string
 	if intent := strings.TrimSpace(args.Intent); intent != "" {
 		flags = append(flags, "--intent", intent)
+	}
+	return flags, nil
+}
+
+func playbooksFlags(arguments string) ([]string, error) {
+	args, err := decodeArgs[playbooksArgs](arguments)
+	if err != nil {
+		return nil, err
+	}
+	idValue := strings.TrimSpace(args.ID)
+	intentValue := strings.TrimSpace(args.Intent)
+	qValue := strings.TrimSpace(args.Q)
+	tagValue := strings.TrimSpace(args.Tag)
+	statusValue := strings.TrimSpace(args.Status)
+	archivedValue := strings.TrimSpace(args.Archived)
+	cursorValue := strings.TrimSpace(args.Cursor)
+	if idValue != "" {
+		var conflicts []string
+		for name, value := range map[string]string{
+			"intent": intentValue, "q": qValue, "tag": tagValue,
+			"status": statusValue, "archived": archivedValue, "cursor": cursorValue,
+		} {
+			if value != "" {
+				conflicts = append(conflicts, name)
+			}
+		}
+		if args.Limit != 0 {
+			conflicts = append(conflicts, "limit")
+		}
+		if len(conflicts) > 0 {
+			sort.Strings(conflicts)
+			return nil, fmt.Errorf("id 读取详情时不能同时给列表参数（冲突：%s）", strings.Join(conflicts, "、"))
+		}
+	}
+	if intentValue != "" {
+		var conflicts []string
+		for name, value := range map[string]string{"tag": tagValue, "status": statusValue, "archived": archivedValue} {
+			if value != "" {
+				conflicts = append(conflicts, name)
+			}
+		}
+		if len(conflicts) > 0 {
+			sort.Strings(conflicts)
+			return nil, fmt.Errorf("intent 召回模式不使用 tag/status/archived（冲突：%s）", strings.Join(conflicts, "、"))
+		}
+	}
+	switch statusValue {
+	case "", "confirmed", "candidate", "retired":
+	default:
+		return nil, fmt.Errorf("status 只能是 confirmed/candidate/retired，收到 %q", statusValue)
+	}
+	switch archivedValue {
+	case "", "exclude", "include", "only":
+	default:
+		return nil, fmt.Errorf("archived 只能是 exclude/include/only，收到 %q", archivedValue)
+	}
+	var flags []string
+	if idValue != "" {
+		flags = append(flags, "--id", idValue)
+	}
+	if intentValue != "" {
+		flags = append(flags, "--intent", intentValue)
+	}
+	if qValue != "" {
+		flags = append(flags, "--q", qValue)
+	}
+	if tagValue != "" {
+		flags = append(flags, "--tag", tagValue)
+	}
+	if statusValue != "" {
+		flags = append(flags, "--status", statusValue)
+	}
+	if archivedValue != "" {
+		flags = append(flags, "--archived", archivedValue)
+	}
+	flags, err = appendLimit(flags, args.Limit)
+	if err != nil {
+		return nil, err
+	}
+	if cursorValue != "" {
+		flags = append(flags, "--cursor", cursorValue)
+	}
+	if args.DocOffset != nil || args.DocLimit != nil {
+		if idValue == "" {
+			return nil, fmt.Errorf("doc_offset/doc_limit 只能与 id 一起使用")
+		}
+	}
+	appendValue := func(name, flag string, value *int) error {
+		if value == nil {
+			return nil
+		}
+		if *value < 0 {
+			return fmt.Errorf("%s 必须是非负整数，收到 %d", name, *value)
+		}
+		flags = append(flags, flag, strconv.Itoa(*value))
+		return nil
+	}
+	if err := appendValue("doc_offset", "--doc-offset", args.DocOffset); err != nil {
+		return nil, err
+	}
+	if err := appendValue("doc_limit", "--doc-limit", args.DocLimit); err != nil {
+		return nil, err
 	}
 	return flags, nil
 }

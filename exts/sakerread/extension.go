@@ -23,8 +23,8 @@ type Extension struct{}
 func New() *Extension { return &Extension{} }
 
 // Load reads SAKER_READ_HELP once and builds the tool surface for that mode.
-// The default (unset or any value other than "layered") keeps the six full
-// descriptions, so mounting the extension stays byte-compatible with the
+// The default (unset or any value other than "layered") keeps every tool's
+// long description, so mounting the extension stays byte-compatible with the
 // surface that existed before layered help.
 func (e *Extension) Load(scope *extension.Scope) error {
 	return extension.Add[coretool.Tool](scope, newToolsForMode(defaultCommandRunner, defaultTimeout, currentReadHelpMode())...)

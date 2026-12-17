@@ -28,7 +28,7 @@ import (
 // same snapshot to compare the Saker CLI flags, trailer and Skill/prompt names
 // against it; a drift on either side fails one of the two tests.
 //
-// Baseline: default full mode (SAKER_READ_HELP unset), six tools, facts long
+// Baseline: default full mode (SAKER_READ_HELP unset), seven tools, facts long
 // description byte-for-byte. Refresh after an intentional full-mode contract
 // change with:
 //
@@ -44,7 +44,7 @@ const (
 
 // readContractToolOrder is the baseline registration order in full mode.
 var readContractToolOrder = []string{
-	boardToolName, wakeToolName, focusToolName, factsToolName, changesToolName, readinessToolName,
+	boardToolName, wakeToolName, focusToolName, factsToolName, changesToolName, readinessToolName, playbooksToolName,
 }
 
 // readContractVerbByTool is the one-to-one tool -> CLI verb mapping the
@@ -56,6 +56,7 @@ var readContractVerbByTool = map[string]string{
 	factsToolName:     "facts",
 	changesToolName:   "changes",
 	readinessToolName: "readiness",
+	playbooksToolName: "playbooks",
 }
 
 // readContractTrailerFields is the trailer contract the CLI's cliWriter.finish
@@ -98,6 +99,7 @@ var readContractExpectedPagination = map[string]readContractPagination{
 	factsToolName:     {ServerPaged: true, LimitArg: true, CursorArg: true, DetailWindows: readContractDetailWindows},
 	changesToolName:   {ServerPaged: true, LimitArg: true, CursorArg: true},
 	readinessToolName: {ServerPaged: false, LimitArg: false, CursorArg: false},
+	playbooksToolName: {ServerPaged: true, LimitArg: true, CursorArg: true, DetailWindows: []string{"doc_offset", "doc_limit"}},
 }
 
 type readContractTrailer struct {
@@ -185,6 +187,14 @@ func readContractSampleOf(t *testing.T, name string, field reflect.StructField) 
 		// layer is an enum string; a plain "sample" would be rejected by the
 		// flag mapper and the schema enum is hot/warm/cold/focus.
 		return "hot"
+	}
+	if name == "status" {
+		// playbooks status filter; the schema enum is confirmed/candidate/retired.
+		return "candidate"
+	}
+	if name == "archived" {
+		// playbooks archive filter; the schema enum is exclude/include/only.
+		return "include"
 	}
 	switch field.Type.Kind() {
 	case reflect.String:
@@ -293,16 +303,36 @@ func readContractAllArguments(t *testing.T, info readContractArgsInfo) string {
 	return string(payload)
 }
 
-func readContractSingleArgument(t *testing.T, info readContractArgsInfo, property string) string {
+// readContractWindowCompanion returns the argument a detail-window or
+// historical-version flag requires on the tool that owns it. The mapper
+// refuses the window alone, so a one-property sample has to carry this
+// companion; the flag assertion then includes the companion's flag too.
+func readContractWindowCompanion(toolName, property string) (string, any, bool) {
+	if !slices.Contains(readContractDetailWindows, property) && !slices.Contains(readContractVersionSelectors, property) {
+		return "", nil, false
+	}
+	switch toolName {
+	case factsToolName:
+		return "ids", []string{"f_sample"}, true
+	case playbooksToolName:
+		if slices.Contains(readContractVersionSelectors, property) {
+			return "", nil, false
+		}
+		return "id", "pb_sample", true
+	default:
+		return "", nil, false
+	}
+}
+
+func readContractSingleArgument(t *testing.T, toolName string, info readContractArgsInfo, property string) string {
 	t.Helper()
 	field, ok := info.fields[property]
 	if !ok {
 		t.Fatalf("schema property %q has no args struct field", property)
 	}
 	args := map[string]any{property: readContractSampleOf(t, property, field)}
-	if slices.Contains(readContractDetailWindows, property) || slices.Contains(readContractVersionSelectors, property) {
-		// The detail window flags are only valid with exactly one id.
-		args["ids"] = []string{"f_sample"}
+	if companion, value, ok := readContractWindowCompanion(toolName, property); ok {
+		args[companion] = value
 	}
 	payload, err := json.Marshal(args)
 	if err != nil {
@@ -318,6 +348,15 @@ func readContractSingleArgument(t *testing.T, info readContractArgsInfo, propert
 // accept an impossible combination.
 func readContractAllFlags(t *testing.T, tool *cliTool, info readContractArgsInfo) []string {
 	t.Helper()
+	// playbooks has three mutually exclusive input modes. The all-arguments
+	// helper cannot put id and list/recall fields in one sample, so collect the
+	// list/recall flags and the detail-window flags from valid mode samples.
+	if tool.name == playbooksToolName {
+		emitted := readContractEmittedFlags(t, tool, `{"q":"sample","tag":"sample","status":"candidate","archived":"include","limit":1,"cursor":"c"}`)
+		emitted = append(emitted, readContractEmittedFlags(t, tool, `{"intent":"in_sample","q":"sample","limit":1,"cursor":"c"}`)...)
+		emitted = append(emitted, readContractEmittedFlags(t, tool, `{"id":"pb_sample","doc_offset":0,"doc_limit":1}`)...)
+		return slices.Compact(readContractSorted(emitted))
+	}
 	emitted := readContractEmittedFlags(t, tool, readContractAllArguments(t, info))
 	if tool.name == factsToolName {
 		emitted = append(emitted, readContractEmittedFlags(t, tool, `{"ids":["f_sample"],"record_version":1}`)...)
@@ -361,15 +400,15 @@ func TestReadContractSchemaPropertiesMatchFlags(t *testing.T) {
 				t.Fatalf("schema required = %v, want all args optional", schema.Required)
 			}
 
-			// Every property maps to exactly its own flag. For the facts
-			// detail windows the sample carries the one id they require, so
-			// the emitted set is --ids plus the window flag.
+			// Every property maps to exactly its own flag. Detail-window and
+			// version samples carry the one-identifier companion their mapper
+			// requires, so the emitted set is that companion plus the flag.
 			for _, property := range info.order {
-				arguments := readContractSingleArgument(t, info, property)
+				arguments := readContractSingleArgument(t, tool.name, info, property)
 				emitted := readContractEmittedFlags(t, tool, arguments)
 				want := []string{readContractFlagName(property)}
-				if slices.Contains(readContractDetailWindows, property) || slices.Contains(readContractVersionSelectors, property) {
-					want = append([]string{"--ids"}, want...)
+				if companion, _, ok := readContractWindowCompanion(tool.name, property); ok {
+					want = append([]string{"--" + strings.ReplaceAll(companion, "_", "-")}, want...)
 				}
 				if got, wantSorted := readContractSorted(emitted), readContractSorted(want); !slices.Equal(got, wantSorted) {
 					t.Errorf("property %q emits flags %v, want %v", property, got, wantSorted)
@@ -451,6 +490,51 @@ func TestReadContractFactsDetailWindows(t *testing.T) {
 	} {
 		if _, err := facts.flags(arguments); err == nil {
 			t.Errorf("%s accepted %s; detail windows require exactly one ids element", factsToolName, arguments)
+		}
+	}
+}
+
+// playbooks has its own single-id body window. The property names are the
+// same as facts doc windows, but the companion identifier is id (singular);
+// the mapper must refuse either window without it.
+func TestReadContractPlaybooksDetailWindows(t *testing.T) {
+	tools := readContractFullTools(t)
+	byName := map[string]*cliTool{}
+	for _, tool := range tools {
+		byName[tool.name] = tool
+	}
+	playbooks, ok := byName[playbooksToolName]
+	if !ok {
+		t.Fatalf("full mode has no %s", playbooksToolName)
+	}
+	schema := readContractSchemaOf(t, playbooks)
+	for _, property := range []string{"doc_offset", "doc_limit"} {
+		raw, ok := schema.Properties[property]
+		if !ok {
+			t.Fatalf("%s schema is missing %q", playbooksToolName, property)
+		}
+		var decoded struct {
+			Type string `json:"type"`
+		}
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("%s schema property %q: %v", playbooksToolName, property, err)
+		}
+		if decoded.Type != "integer" {
+			t.Errorf("%s schema property %q type = %q, want integer", playbooksToolName, property, decoded.Type)
+		}
+		arguments := fmt.Sprintf(`{"id":"pb_sample",%q:1}`, property)
+		emitted := readContractEmittedFlags(t, playbooks, arguments)
+		want := []string{"--id", readContractFlagName(property)}
+		if got, wantSorted := readContractSorted(emitted), readContractSorted(want); !slices.Equal(got, wantSorted) {
+			t.Errorf("%s %q emits flags %v, want %v", playbooksToolName, property, got, wantSorted)
+		}
+	}
+	for _, arguments := range []string{
+		`{"doc_offset":1}`,
+		`{"doc_limit":1}`,
+	} {
+		if _, err := playbooks.flags(arguments); err == nil {
+			t.Errorf("%s accepted %s; doc windows require id", playbooksToolName, arguments)
 		}
 	}
 }
@@ -863,7 +947,7 @@ func TestReadContractSnapshotFocusLayerEnumIncludesFocus(t *testing.T) {
 // TestReadContractHelpMirrorsFullDescriptions ties the layered A/B arm's
 // saker_help to the same contract the full snapshot records: the default full
 // mode exposes no saker_help; layered mode adds exactly one; its topic enum is
-// the six read verbs; and each topic returns the full-mode description
+// the registered read verbs; and each topic returns the full-mode description
 // byte-for-byte (facts included), so the short resident contract can never
 // point at a second, drifting copy. Only the facts resident description and
 // tool count differ between the arms; every schema stays identical.
@@ -907,7 +991,7 @@ func TestReadContractHelpMirrorsFullDescriptions(t *testing.T) {
 		wantTopics = append(wantTopics, tool.verb)
 	}
 	if got := helpSchema.Properties["topic"].Enum; !slices.Equal(got, wantTopics) {
-		t.Errorf("%s topic enum = %v, want the six read verbs %v", helpToolName, got, wantTopics)
+		t.Errorf("%s topic enum = %v, want the %d registered read verbs %v", helpToolName, got, len(wantTopics), wantTopics)
 	}
 
 	for _, tool := range full {
