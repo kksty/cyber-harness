@@ -105,7 +105,18 @@ func isRetryableError(err error) bool {
 	}
 	var apiErr *provider.APIError
 	if errors.As(err, &apiErr) {
-		return apiErr.IsRetryable()
+		// A response with an HTTP status is classified by that status alone.
+		// StatusCode 0 means the gateway delivered the error inside an HTTP 200
+		// body (an SSE error chunk or a JSON error object), as magpie's
+		// opencode-go upstream does for a dropped stream:
+		// `API error [api_error]: OpenCode Go: connection lost mid-reply (...)`
+		// (huya.com journals, 2026-12-22). There is no status to classify, and
+		// IsRetryable() answers false for 0, so fall through to the same text
+		// verdict an untyped error gets: permanent in-stream verdicts (quota,
+		// invalid request) still fail fast, transient link loss retries.
+		if apiErr.StatusCode != 0 {
+			return apiErr.IsRetryable()
+		}
 	}
 	return isRetryableByMessage(err)
 }
@@ -123,6 +134,9 @@ func isRetryableByMessage(err error) bool {
 		"connection reset",
 		"connection refused",
 		"connection closed",
+		// Gateway wording for the same dropped upstream stream, including the
+		// HTTP/2 variant ("client connection lost", "connection lost mid-reply").
+		"connection lost",
 		// Windows socket text, seen in the TSecBench 2026-11-22 journals. The
 		// numbers are checked above; these cover wrappers that dropped the errno.
 		"did not properly respond",
