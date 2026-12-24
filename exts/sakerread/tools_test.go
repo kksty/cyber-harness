@@ -163,7 +163,7 @@ func TestToolDescriptionsStateTheReadContractV2(t *testing.T) {
 			"when（最多 400 字符，裁剪时 when_truncated=true）",
 			"status 是读面派生的 confirmed/candidate/retired",
 			"source_changed/content_changed",
-			"召回行给 id、status、title、when、outcome、score、match、missing_tags、supporting_facts",
+			"召回行给 id、status、title、when、outcome、score、match、missing_tags、supporting_facts、source_changed/content_changed、tactic_reference",
 			"type=playbook",
 			"type=playbook_source",
 			"from_facts=id 或 id@断言版本",
@@ -306,7 +306,7 @@ var fullDescriptionBaseline = []struct {
 	{factsToolName, 6456, "9efbcb9e4f9a022b3a56872f8f445c63bcb919c64e615ace57bd42ea6dde9d61"},
 	{changesToolName, 1431, "664d71033697097253b1191b8218b41d87df6978d7ebf9d2bfbd5d9f6af7ce21"},
 	{readinessToolName, 2121, "eb29d14ab094f54f5bddd63101391791ad16e3d265a772896a9aee39c5ce7a27"},
-	{playbooksToolName, 2880, "41ec530d66ebbd4aa498b0bac3256134a80c1f7b2d19ed387205bb49eb3473db"},
+	{playbooksToolName, 3035, "2c9500aa842b1c5cf0738f767fa3b1c81ca423be4b39d51842a59185ef3ddcfa"},
 }
 
 // The default surface is the A arm of the A/B: seven read tools, no saker_help,
