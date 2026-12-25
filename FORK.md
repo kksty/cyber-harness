@@ -40,6 +40,63 @@ A skipped check leaves compatibility unverified.
 
 ## Merge history
 
+### 2026-12-26 — upstream `8eedbcf8` (current)
+
+Upstream `master` at `8eedbcf8` is 18 commits and 144 files
+(+17,498 / -1,835) ahead of the common ancestor `9b0d42a6`. Before this merge
+`saker/fixes` was `d34b109f`, 90 commits ahead of that ancestor. The merge ran
+on `integrate/upstream-8eedbcf8`: merge commit `00457475` and adaptation commit
+`84cf92e3` (local branch head at the time of this note; `origin/saker/fixes`
+still points at the old published head).
+
+The merge produced 19 conflicted files and 42 conflict blocks. All conflicting
+files took the upstream execution architecture as their base; old per-tool
+`Base.ResolvePaths`/Playwright `resolvePath` patches, the embedded-shell prompt
+and test copy, and the old curl `createFile` helper were not restored. Follow-up
+work restored only the capabilities that upstream does not provide, at the new
+execution boundary:
+
+- Per-turn `ToolEnv` and `CYBER_INVOCATION_SESSION/TURN/CALL` are injected when a
+  native-shell execution starts, so native shell, bridge/shim, local runner and
+  background sessions receive the same environment; explicit `Options.Env`
+  still wins. Concurrent invocations keep independent values.
+- `exts/prompt` keeps the session-stable `Session Started` time and the
+  `## Constraints` compaction section; the Windows/native-shell wording comes
+  from upstream. Scanner prompt goldens were refreshed.
+- `core/tool.RunCommand` keeps the Windows MSYS program-name mapping
+  (`/c/...` → `C:\...`) without touching arguments.
+- Curl keeps its `--tlsv1*` minimum-version switch and creates missing output
+  parent directories in curl's own writers. `/dev/null` now maps to the host
+  null device in `tools/toolargs`; `tools/toolargs.NewGoFlagsParser` shields
+  Windows `/dev/...` values from go-flags option matching. Neutron restores
+  parsed/compiled/dropped template coverage on both host and local-runner paths
+  without polluting `-j`/`-o`.
+- Guardrail BLOCK is preserved regardless of confidence; hybrid escalates
+  low-confidence ALLOW/REVIEW to JEV; IOA schema compilation fails closed and
+  the browser IOA store follows the hub DB basename (`--ioa-db` overrides); AOPWS
+  treats a close-without-frame EOF (1006) as a read failure; evaluator retries
+  follow typed errors, only output-limit truncation gets one budget escalation,
+  and token usage merges through one counter/scalar-aware sink without the old
+  `eval_model_hash`.
+- `/resume` resolves a relative history path against the workspace without a
+  static workspace-whitelist and no longer encodes the session id in text;
+  `CommandResult.session_id` is the only continuation identity. AOP command
+  replies still start with the historical receipt and then send the structured
+  result on the same envelope.
+- The benchmark role contract is selected by `CYBER_AGENT_ROLE`
+  (`benchmark` default, `embedded` for a host that owns the contract), separate
+  from `CYBER_EXCLUDE_TOOLS` (tool names only). `tools/contracteval` was removed
+  from the release branch and remains on the `eval/contract` branch at
+  `6927a99a`; `tools/terminal` tests use the upstream native-shell TestMain with
+  the Windows POSIX PATH helper; `*.golden` and both read-contract snapshots are
+  LF-pinned.
+
+The numbered entries below are historical patch notes. Where an entry describes
+an earlier stage (for example the embedded POSIX interpreter, per-tool path
+resolvers, or excluding `benchmark` through `CYBER_EXCLUDE_TOOLS`), the current
+behavior is the source tree and this 2026-12-26 section; do not reintroduce the
+superseded form without new evidence.
+
 On 2026-11-24, upstream `master` at `585d8643` was an ancestor of the
 published fork at `8f61e0d4`. The merge retained the upstream search extension
 and the fork's OpenCode request routing. All 12 generated AOP files matched
@@ -84,7 +141,9 @@ checkout (fingerprint `5eebdca2`).
 ## Local patches
 
 Numbers are stable identifiers used by commits and history; entries marked
-"Removed" point at [Superseded patches](#superseded-patches).
+"Removed" point at [Superseded patches](#superseded-patches). This catalogue
+predates the 2026-12-26 upstream sync; see the latest merge entry above for
+which capabilities moved to the new execution boundary or were superseded.
 
 1. **`fix(session): deliver continued turn input to the inbox`**
    `agent/session/session.go`.
@@ -176,13 +235,12 @@ Numbers are stable identifiers used by commits and history; entries marked
 
 7. **Null device arguments and environment contracts** (2026-11-06, Saker D129)
    Touch passed `/dev/null` to the built-in curl output flag on Windows.
-   The embedded shell already maps null redirection correctly; curl instead
-   joined that path to the case directory. Its file resolver now maps the
-   POSIX null device to os.DevNull for body, header, trace and file inputs.
-   Loopback HTTP regressions cover body/header/trace discard with write-out,
-   and the terminal regression proves shell redirection needs no new handler.
-   Native bash descriptions identify the host OS/architecture and POSIX
-   interpreter; file schemas identify session-relative paths. Arsenal knowledge
+   The terminal tool now runs the host's native shell; the shared path layer in
+   `tools/toolargs` maps the POSIX null device to the host null device for
+   inputs and outputs, and curl creates missing output parent directories in
+   its own writers. Loopback HTTP regressions cover body/header/trace discard
+   with write-out. Native shell descriptions identify the host OS/architecture;
+   file schemas identify execution-relative paths. Arsenal knowledge
    distinguishes host artifacts, the file-service root and WSL environments.
    No distribution name, forced installation or attack workflow is introduced.
    Tests: tools/curl, tools/terminal, tools/files, tools/arsenal, exts/skills.
@@ -483,29 +541,20 @@ Numbers are stable identifiers used by commits and history; entries marked
     is quick-reference text only, so no session data, configuration or ledger
     migration is involved.
 
-20. **Give the Windows shell tests the host's coreutils PATH** (2026-11-26,
-    Windows test reliability)
-    `tools/terminal/testmain_windows_test.go` (new),
-    `tools/terminal/bash_syntax_test.go`, `tools/terminal/foreground_windows_test.go`.
-    Root cause: the bash tool is an embedded POSIX interpreter, so external
-    commands (`cat`, `wc`, `sleep`, …) resolve from PATH. The production host
-    already prepends Git for Windows' `usr\bin` before starting an agent shell
-    (Saker's `host.childEnv`), but `go test ./tools/terminal` ran the interpreter
-    with the bare developer PATH: `cat`/`wc` were "executable file not found in
-    %PATH%" and `sleep 30` exited immediately, so the foreground-cancel
-    regression reported "canceled command continued". A windows-only `TestMain`
-    now performs the same PATH prepend (git-on-PATH sibling first, then Program
-    Files, `%LOCALAPPDATA%\Programs\Git`, scoop, MSYS2). `requirePOSIXShell` now
-    genuinely checks `cat`/`wc`/`sleep` and skips with an install hint when none
-    is found, so a machine without Git/MSYS2 skips instead of failing.
-    Tests: `go test ./tools/terminal -count=1` passes on Windows with Git for
-    Windows installed; without one the affected tests skip.
-    Rollback: delete the windows `TestMain` and restore `requirePOSIXShell` to
-    the empty helper; test-only change, no runtime behavior.
+20. **Give the Windows native-shell tests the host's coreutils PATH**
+    (2026-11-26; updated 2026-12-26 for the upstream test entrypoint)
+    `tools/terminal/posix_path_test.go`, `tools/terminal/bridge_local_test.go`,
+    `tools/terminal/bash_syntax_test.go`.
+    The upstream native-shell TestMain calls `ensurePOSIXOnPath` on Windows so
+    `requirePOSIXShell` checks the Git/MSYS2 coreutils it invokes (`cat`, `wc`,
+    `sleep`), prepending the git-on-PATH sibling, Program Files,
+    `%LOCALAPPDATA%\Programs\Git`, scoop and MSYS2 candidates. The helper
+    skips with an install hint when none is found. Tests:
+    `go test ./tools/terminal -count=1`. Test-only; non-Windows hosts have the
+    utilities on PATH already.
 
-21. **`feat(scanner): exclude the benchmark role contract via
-    CYBER_EXCLUDE_TOOLS=benchmark`** (2026-12-01, Saker embedded-host role
-    contract)
+21. **`feat(scanner): select the embedded role contract via
+    CYBER_AGENT_ROLE=embedded`** (2026-12-01; role split 2026-12-26)
     `exts/scanner/prompt_cyber.go`, `exts/scanner/extension.go`,
     `exts/scanner/skills/skills.go`, `.gitattributes`,
     `exts/scanner/skills/cyber/SKILL.md`,
@@ -523,7 +572,7 @@ Numbers are stable identifiers used by commits and history; entries marked
     (`okf.markdown` prompt section, `okf` command, reference bundle). An
     embedded host that owns the ledger supplies its own role contract and
     reports findings through its own interface, so those sections conflict with
-    it. `CYBER_EXCLUDE_TOOLS` gains the recognized name `benchmark`: the
+    it. `CYBER_AGENT_ROLE=embedded` selects the embedded role: the
     scanner extension is built by the new `NewTools` constructor, which
     registers the tool prompt contribution (`scanner.commands`: pseudo-command
     section on the main prompt; the full worker document — identity,
@@ -559,12 +608,12 @@ Numbers are stable identifiers used by commits and history; entries marked
     tools-only body without `{{findings_path}}` (T3);
     `TestEmbeddedSkillDocumentsHaveNoCarriageReturns` fails on a CRLF checkout
     missing the `*.md` attribute rule;
-    `TestExcludedBenchmarkRemovesOKFAndBenchmarkContract` pins the composition
-    root with and without the variable (T4).
-    Rollback: start the scan node without `benchmark` in
-    `CYBER_EXCLUDE_TOOLS`; no configuration field, flag or stored data is
-    involved. Reverting the code restores the single-file skill and the
-    combined prompt contribution.
+    `TestEmbeddedAgentRoleRemovesOKFAndBenchmarkContract` pins the composition
+    root with the role selected and rejected unknown values (T4).
+    `CYBER_EXCLUDE_TOOLS` is again only a tool-name list (subagent, ioa,
+    sakerread); `benchmark` there is not a recognized contract switch.
+    Rollback: leave `CYBER_AGENT_ROLE` unset (benchmark default) or set
+    `benchmark`; no stored data is involved.
 
 22. **`docs(subagent): state the mode boundaries in the tool description`**
     (2026-12-03, Saker embedded-host delegation)
@@ -602,9 +651,11 @@ Numbers are stable identifiers used by commits and history; entries marked
     Root cause: the hub built `ioaserver.NewBrowser` with `AccessKey` only, so
     `tools/ioa/server` fell back to `:memory:`; every hub restart lost IOA
     spaces, messages and per-recipient cursors, turning a restart into a silent
-    message gap the operator could not see. `ioaDatabase` now derives
-    `<dir of --db>/ioa.db` for a file-backed hub and keeps `:memory:` only for
-    an explicitly in-memory one. The IOA server already supported `Database`;
+    message gap the operator could not see. `ioaDatabase` keeps the legacy
+    `<dir>/ioa.db` for the default `cyber-harness.db`, derives
+    `<base>.ioa.db` for other hub database basenames so two hubs in one
+    directory do not share cursors, accepts `--ioa-db`, and keeps `:memory:`
+    only for an explicitly in-memory one. The IOA server already supported `Database`;
     this patch closes the assembly gap. The standalone `cyber-scan ioa serve`
     had the same gap at the other entry point and now derives
     `<data-dir>/ioa.db` when nothing is configured (`--ioa-db` /
@@ -632,7 +683,10 @@ Numbers are stable identifiers used by commits and history; entries marked
     belongs there: a POST message whose `content_type` names an embedded skill
     is compiled against that schema (cached) and refused with 422 before it
     reaches the store; content types without an embedded schema (plain
-    collaboration text, reviewer replies) pass through unchanged. The refusal
+    collaboration text, reviewer replies) pass through unchanged. Since
+    2026-12-26 a missing schema and a schema that exists but cannot be read or
+    compiled are distinct: the former passes as ordinary text, the latter fails
+    closed with 500 and stores nothing. The refusal
     body matches the external server's `{"detail": ...}` shape.
     Tests: `go test ./tools/ioa/... ./exts/ioa/...`;
     `TestMessageWriteValidatesTheProtocolSchemaAtTheServer` fails on the
@@ -645,17 +699,15 @@ Numbers are stable identifiers used by commits and history; entries marked
     `proto/types/command.proto`, regenerated `core/types/command.pb.go` +
     `web/frontend/src/gen/types/command_pb.ts`,
     `agent/session/{session.go,commands.go,commands_test.go}`.
-    Root cause: the rotated continuation id existed only in the `/resume`
-    result text (`已恢复 N 条消息：<path>（session=<id>）`). `CommandResult` had no
-    session field and the continuation's own `SessionStarted.ParentSessionId`
-    is on a timeline that cannot be read before the id is known, so an AOP
-    caller (Saker `internal/aopexec/history_resume.go`) had to parse the
-    sentence. The field closes that: `Session.Command` writes the session id
-    into every result after the handler returns, and a rotating command has
-    already rotated, so the value is the continuation. The sentence keeps the
-    id for the console reader but is no longer a contract.
-    Tests: `go test ./agent/session -run TestResumeCommandIsWorkspaceScoped`
-    (asserts `session_id == rotated`); Saker pins its side with
+    `Session.Command` writes the session id into every result after the handler
+    returns, and a rotating command has already rotated, so the value is the
+    continuation. The 2026-12-26 sync removed the old text suffix
+    (`（session=<id>）`) and the workspace path whitelist: `/resume` anchors a
+    relative history path at the workspace and accepts any caller-supplied
+    absolute path, like other session input. `CommandResult.session_id` is the
+    only continuation identity. Tests:
+    `go test ./agent/session -run TestResumeCommandUsesCallerHistoryAndReportsContinuation`
+    (asserts the structured id and the absence of an id in text); Saker pins its side with
     `TestContinuationFromResultReadsTheStructuredField` and
     `TestNativeCommandAcceptsResultReply`.
     Rollback: drop the field from the proto and regenerate; revert the
@@ -959,10 +1011,10 @@ the 2026-11-09 rebase. Do not reintroduce them without new evidence.
   2026-12-12). `pkg/harness.Config.ExcludeTools` was a library-only switch for
   keeping the native `subagent` tool out of a session. The product does not
   embed `pkg/harness` (Saker runs the built Hub and scan binaries and sets
-  `CYBER_EXCLUDE_TOOLS=benchmark` in their environment, see Saker `hostEnv`),
-  so the library field had no consumer and duplicated the distribution switch
-  that `cmd/cyber-scan` already parses. The environment variable remains the
-  single exclusion surface. Verify with `go test ./pkg/harness ./cmd/cyber-scan`.
+  `CYBER_AGENT_ROLE=embedded` plus `CYBER_EXCLUDE_TOOLS` for actual tool names
+  in their environment, see Saker `hostEnv`), so the library field had no
+  consumer and duplicated the distribution switches that `cmd/cyber-scan`
+  already parses. Verify with `go test ./pkg/harness ./cmd/cyber-scan`.
 
 Not adopted from upstream: the flat guardrail `Rules` embed added by #205. Upstream
 renamed `JEVConfig` to `Rules`, embedded it in `Config`, and moved
