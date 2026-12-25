@@ -21,13 +21,13 @@ func TestLLMHealthUsesEffectiveRuntime(t *testing.T) {
 	}})
 	for _, request := range []*types.LLMProbeRequest{nil, {}} {
 		result, err := api.TestLLM(context.Background(), request)
-		if err != nil || !result.GetOk() || result.GetModel() != "stub-model" || result.GetReply() != "runtime-pong" || gotAuth != "Bearer runtime-key" {
+		if err != nil || !result.GetOk() || result.GetModel() != "runtime-model" || result.GetServedModel() != "stub-model" || result.GetReply() != "runtime-pong" || gotAuth != "Bearer runtime-key" {
 			t.Fatalf("runtime probe = %v, error = %v, auth = %q", result, err, gotAuth)
 		}
 	}
 	// Editing a saved profile still tests that profile, without runtime overrides.
 	result, err := api.TestLLM(context.Background(), &types.LLMProbeRequest{ProfileId: "saved", Provider: "openai", Model: "edited-model", BaseUrl: server.URL + "/v1"})
-	if err != nil || !result.GetOk() || result.GetModel() != "stub-model" || gotAuth != "Bearer stored-key" {
+	if err != nil || !result.GetOk() || result.GetModel() != "edited-model" || result.GetServedModel() != "stub-model" || gotAuth != "Bearer stored-key" {
 		t.Fatalf("settings probe = %v, error = %v, auth = %q", result, err, gotAuth)
 	}
 	api.options.RuntimeLLM = func() provider.ProviderConfig {
