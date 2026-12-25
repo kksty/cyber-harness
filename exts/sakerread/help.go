@@ -40,7 +40,9 @@ func currentReadHelpMode() readHelpMode {
 // helpToolDescription stays short on purpose: the tool only looks up a contract
 // this binary already carries; it does not call the CLI or read any ledger. It
 // names the edge cases where the resident short contract is not enough, so the
-// model has a concrete reason to look up the full one.
+// model has a concrete reason to look up the full one. In layered mode every
+// read tool keeps a short resident description and this lookup returns that
+// tool's complete text.
 const helpToolDescription = "查看 Saker 只读工具的完整契约（用途、参数、输出与续读）。只读本地：只返回文本，不调用 Saker CLI、不读取账本，也不依赖环境。遇 blocked、跨页版本变化、多 id 预览、错误等边界或不确定怎么续读时，先查对应 topic。topic 必填，可选值：board、wake、focus、facts、changes、readiness、playbooks。"
 
 type helpArgs struct {
@@ -49,8 +51,9 @@ type helpArgs struct {
 
 // helpTool serves the full contract of one read tool from the same description
 // constants those tools carry in full mode. There is no second copy, so the
-// resident contract and the on-demand contract cannot drift apart; and because
-// the lookup is local, it never needs SAKER_BIN, SAKER_AUTH or the ledger.
+// full-mode contract, the layered resident pointer and the on-demand contract
+// cannot drift apart; and because the lookup is local, it never needs
+// SAKER_BIN, SAKER_AUTH or the ledger.
 type helpTool struct{}
 
 func newHelpTool() *helpTool { return &helpTool{} }
@@ -85,8 +88,9 @@ func helpTopicList() string {
 
 // readToolContract returns the full-mode description text of the read tool for
 // topic. The returned string is exactly the description the tool carries in
-// full mode: no wrapper, no trailer and no CLI output are added, so the answer
-// is the single source of truth for the contract.
+// full mode and what saker_help returns in layered mode: no wrapper, no trailer
+// and no CLI output are added, so the answer is the single source of truth for
+// the complete contract.
 func readToolContract(topic string) (string, bool) {
 	switch topic {
 	case boardTopic:

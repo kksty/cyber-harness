@@ -84,11 +84,10 @@ func TestExtensionRegistersAllReadToolsByDefault(t *testing.T) {
 	}
 }
 
-// SAKER_READ_HELP=layered is read when the extension loads: saker_facts gets
-// the short resident contract, saker_help is mounted, the other
-// descriptions stay full, and the help lookup works through the real tool
-// registry without any Saker environment.
-func TestExtensionLayeredModeAddsHelpAndShortFacts(t *testing.T) {
+// SAKER_READ_HELP=layered is read when the extension loads: all seven read
+// tools get short resident descriptions, saker_help is mounted, and the help
+// lookup works through the real tool registry without any Saker environment.
+func TestExtensionLayeredModeAddsHelpAndShortDescriptions(t *testing.T) {
 	t.Setenv(readHelpEnvKey, "layered")
 	executor, registered := loadSakerReadToolSurface(t)
 	if len(registered) != len(readToolNames)+1 {
@@ -100,16 +99,14 @@ func TestExtensionLayeredModeAddsHelpAndShortFacts(t *testing.T) {
 			t.Errorf("layered tool registry is missing %s", name)
 			continue
 		}
-		if name == factsToolName {
-			if description != factsLayeredDescription {
-				t.Error("layered saker_facts description is not the short resident contract")
-			}
-			continue
-		}
 		topic := strings.TrimPrefix(name, sakerToolPrefix)
-		want, _ := readToolContract(topic)
+		want := readToolDescriptionForMode(topic, readHelpModeLayered)
 		if description != want {
-			t.Errorf("%s description changed in layered mode; only saker_facts may be shortened", name)
+			t.Errorf("%s layered description is not the short resident contract", name)
+		}
+		full, _ := readToolContract(topic)
+		if len(description) >= len(full) {
+			t.Errorf("layered %s description is %d bytes, want shorter than full %d bytes", name, len(description), len(full))
 		}
 	}
 	if got := registered[helpToolName]; got != helpToolDescription {

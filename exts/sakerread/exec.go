@@ -18,10 +18,18 @@ import (
 )
 
 const (
-	// defaultTimeout bounds one read verb. The CLI's own HTTP timeout is 30s
-	// and its output is capped (16 KiB, wake 32 KiB), so a CLI process that
-	// outlives 60s is not going to answer; kill it instead of holding the turn.
+	// defaultTimeout is the budget for a read verb that makes one HTTP request.
+	// The CLI's own HTTP timeout is 30s and its output is capped (16 KiB, wake
+	// 32 KiB), so 60s leaves startup/parse margin. Multi-request verbs get one
+	// extra request budget per additional sequential request; see
+	// operationTimeout.
 	defaultTimeout = 60 * time.Second
+
+	// maxOperationTimeout bounds the scaled multi-request budget. A long ids
+	// batch gets enough time for its sequential per-id reads without letting a
+	// pathological call hold the turn for tens of minutes; a batch larger than
+	// this budget allows must be split or read one id at a time.
+	maxOperationTimeout = 5 * time.Minute
 
 	// toolEnvBinKey is the per-turn variable the Saker session supplies with the
 	// absolute path of the saker executable. The host process environment is
@@ -121,27 +129,99 @@ func (e *executor) execute(ctx context.Context, tool, verb string, flags []strin
 		env:  mergedEnvironment(os.Environ(), perTurn),
 		dir:  operation.WorkDirFromContext(ctx, ""),
 	}
+	plan := operationTimeoutPlan(e.timeout, verb, flags)
 	runCtx := ctx
-	if e.timeout > 0 {
+	if plan.budget > 0 {
 		var cancel context.CancelFunc
-		runCtx, cancel = context.WithTimeout(ctx, e.timeout)
+		runCtx, cancel = context.WithTimeout(ctx, plan.budget)
 		defer cancel()
 	}
 	result := e.run(runCtx, request)
-	return e.interpret(ctx, runCtx, tool, result)
+	return e.interpret(ctx, runCtx, tool, plan, result)
+}
+
+// timeoutPlan is the per-call deadline plus whether the call is a multi-id
+// facts batch that reached the cap and must be split on timeout.
+type timeoutPlan struct {
+	budget     time.Duration
+	splitBatch bool
+}
+
+// operationTimeout scales the deadline for the CLI's sequential HTTP requests.
+// One request gets base (by default 60s: the CLI's 30s HTTP timeout plus
+// startup margin); every additional sequential request gets base/2 (30s by
+// default). wake reads board, focus and readiness (three requests), and facts
+// --ids reads one fact per id; every other verb makes one request. The result
+// is capped at maxOperationTimeout (or at base when a caller supplied a larger
+// budget) so a large batch stays bounded.
+func operationTimeout(base time.Duration, verb string, flags []string) time.Duration {
+	return operationTimeoutPlan(base, verb, flags).budget
+}
+
+// operationTimeoutPlan also records when a facts --ids batch is at or above the
+// 5-minute total cap, so a timeout error can tell the model to split the batch
+// or read one id at a time instead of retrying the same oversized call.
+func operationTimeoutPlan(base time.Duration, verb string, flags []string) timeoutPlan {
+	requests := requestCount(verb, flags)
+	raw := base
+	if requests > 1 {
+		raw += time.Duration(requests-1) * (base / 2)
+	}
+	limit := maxOperationTimeout
+	if base > limit {
+		limit = base
+	}
+	budget := raw
+	if budget > limit {
+		budget = limit
+	}
+	return timeoutPlan{
+		budget:     budget,
+		splitBatch: verb == factsTopic && requests > 1 && raw >= maxOperationTimeout,
+	}
+}
+
+// requestCount returns how many sequential HTTP requests the CLI makes for the
+// resolved verb and flags. wake always reads the board and may also read focus
+// and readiness (intent can come from SAKER_SELF rather than --intent), so it
+// is budgeted for all three. facts with ids makes one read per id; its list
+// mode and every other verb make one request.
+func requestCount(verb string, flags []string) int {
+	switch verb {
+	case wakeTopic:
+		return 3
+	case factsTopic:
+		for i := 0; i+1 < len(flags); i++ {
+			if flags[i] != "--ids" {
+				continue
+			}
+			ids := strings.TrimSpace(flags[i+1])
+			if ids == "" {
+				return 1
+			}
+			return strings.Count(ids, ",") + 1
+		}
+		return 1
+	default:
+		return 1
+	}
 }
 
 // interpret turns the process outcome into the model-visible result. Context
 // cancellation and the per-call deadline are checked before the exit status:
 // exec.CommandContext kills the child when either fires, and the resulting
 // non-zero exit status is not a CLI answer.
-func (e *executor) interpret(parent, runCtx context.Context, tool string, result processResult) *aop.ToolResult {
+func (e *executor) interpret(parent, runCtx context.Context, tool string, plan timeoutPlan, result processResult) *aop.ToolResult {
 	if err := parent.Err(); err != nil {
 		return failureResult(tool, "执行未完成："+contextFailureLabel(err)+"。", result)
 	}
 	if err := runCtx.Err(); err != nil {
 		if errors.Is(err, context.DeadlineExceeded) {
-			return failureResult(tool, fmt.Sprintf("执行超时（%s），已终止 CLI 进程，本次读取未完成。", e.timeout), result)
+			headline := fmt.Sprintf("执行超时（本次操作预算 %s），已终止 CLI 进程，本次读取未完成。", plan.budget)
+			if plan.splitBatch {
+				headline += " 本次多 id 批量读取已达到总预算上限，请拆批或逐个 id 读取。"
+			}
+			return failureResult(tool, headline, result)
 		}
 		return failureResult(tool, "执行已取消（context canceled），本次读取未完成。", result)
 	}

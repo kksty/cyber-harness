@@ -28,14 +28,20 @@ const (
 	// Markers are tiered so small MaxResultSize values never spend the whole
 	// budget on prose. Full and short spell out that the cut is display-only,
 	// the result is incomplete, tool pagination/completion status is untouched,
-	// and the tool.result event holds the original. Compact and tiny keep those
-	// semantics in abbreviated form; mini says display truncation + incomplete
-	// + see event; minimal is "[truncated]" for budgets too small for prose.
-	displayMarkerFull    = "[truncated: display truncation only; head+tail kept, middle omitted - incomplete here. Not tool pagination/completion status: has_more/next_cursor/total/error unchanged. Original result in the tool.result event.]"
-	displayMarkerShort   = "[truncated: display truncation only; head+tail kept, middle omitted; incomplete here. Not tool pagination/completion status. Original result in the tool.result event.]"
-	displayMarkerCompact = "[truncated: display truncation; incomplete; not pagination/completion; see event]"
-	displayMarkerTiny    = "[truncated: display truncation; incomplete; not pagination/done; see event]"
-	displayMarkerMini    = "[truncated: display truncation; incomplete; see event]"
+	// and the omitted middle is recoverable by re-running a narrower request
+	// (smaller page/limit, narrower filter, or a targeted item) ONLY when the
+	// tool is read-only or safely replayable. Writes and one-shot side-effect
+	// tools must not be re-run automatically, so the conditional is part of the
+	// marker itself. The marker also does not point at the internal tool.result
+	// event: the model has no tool that reads that event, so it must name an
+	// action the model can actually take. Compact and tiny keep the conditional
+	// in abbreviated form; mini says no auto-rerun unless read-only; minimal is
+	// "[truncated]" for budgets too small for prose.
+	displayMarkerFull    = "[truncated: display cut; head+tail kept, middle omitted; incomplete. Not tool pagination/completion status: has_more/next_cursor/total/error unchanged. If read-only/replayable, retry narrower (smaller page/limit/filter/target); else no auto-rerun.]"
+	displayMarkerShort   = "[truncated: display cut only; head+tail kept, middle omitted; incomplete. Not tool pagination/completion status. If read-only/replayable, retry narrower (smaller page/limit/filter/target); else do not rerun automatically.]"
+	displayMarkerCompact = "[truncated: display cut; incomplete; retry narrower only if read-only/replayable; else no auto-rerun]"
+	displayMarkerTiny    = "[truncated: display cut; incomplete; narrower only if read-only/replayable]"
+	displayMarkerMini    = "[truncated: incomplete; no auto-rerun unless read-only]"
 	displayMarkerMinimal = "[truncated]"
 )
 

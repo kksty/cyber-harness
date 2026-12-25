@@ -417,6 +417,147 @@ func TestExecuteTimeoutStopsTheCLI(t *testing.T) {
 	}
 }
 
+// The CLI makes one HTTP request per read in most verbs, but wake reads three
+// resources and facts --ids reads one fact per id. The outer deadline must
+// cover those sequential requests (the CLI's own HTTP timeout is 30s each)
+// instead of killing a legitimate batch at the 60s single-request budget, and
+// it must stay bounded for long batches.
+func TestOperationTimeoutBudgetsForSequentialCLIRequests(t *testing.T) {
+	cases := []struct {
+		name  string
+		base  time.Duration
+		verb  string
+		flags []string
+		want  time.Duration
+	}{
+		{"board single request", defaultTimeout, boardTopic, nil, 60 * time.Second},
+		{"focus single request", defaultTimeout, focusTopic, []string{"--intent", "in_1"}, 60 * time.Second},
+		{"changes single request", defaultTimeout, changesTopic, []string{"--since", "3"}, 60 * time.Second},
+		{"playbooks id single request", defaultTimeout, playbooksTopic, []string{"--id", "pb_1"}, 60 * time.Second},
+		{"facts list single request", defaultTimeout, factsTopic, nil, 60 * time.Second},
+		{"facts one id single request", defaultTimeout, factsTopic, []string{"--ids", "f_1"}, 60 * time.Second},
+		{"wake three requests", defaultTimeout, wakeTopic, nil, 120 * time.Second},
+		{"wake three requests with intent", defaultTimeout, wakeTopic, []string{"--intent", "in_1"}, 120 * time.Second},
+		{"facts two ids", defaultTimeout, factsTopic, []string{"--ids", "f_1,f_2"}, 90 * time.Second},
+		{"facts three ids", defaultTimeout, factsTopic, []string{"--ids", "f_1,f_2,f_3"}, 120 * time.Second},
+		{"facts five ids", defaultTimeout, factsTopic, []string{"--ids", "f_1,f_2,f_3,f_4,f_5"}, 180 * time.Second},
+		{"facts nine ids at cap", defaultTimeout, factsTopic, []string{"--ids", "1,2,3,4,5,6,7,8,9"}, 5 * time.Minute},
+		{"facts ten ids stay capped", defaultTimeout, factsTopic, []string{"--ids", "1,2,3,4,5,6,7,8,9,10"}, 5 * time.Minute},
+		{"facts huge batch stays capped", defaultTimeout, factsTopic, []string{"--ids", strings.Repeat("f_1,", 200) + "f_1"}, 5 * time.Minute},
+		// The injected timeout scales the whole budget, so timeout tests can
+		// exercise multi-request behavior without waiting minutes.
+		{"wake scales with injected base", 2 * time.Second, wakeTopic, nil, 4 * time.Second},
+		{"facts two ids scales with injected base", 2 * time.Second, factsTopic, []string{"--ids", "f_1,f_2"}, 3 * time.Second},
+		{"base above cap is not shortened", 6 * time.Minute, boardTopic, nil, 6 * time.Minute},
+		{"multi-request base above cap stays at base", 6 * time.Minute, wakeTopic, nil, 6 * time.Minute},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			if got := operationTimeout(test.base, test.verb, test.flags); got != test.want {
+				t.Errorf("operationTimeout(%s, %v) = %s, want %s", test.verb, test.flags, got, test.want)
+			}
+		})
+	}
+}
+
+// The 5-minute total budget on a facts --ids batch is a cap, not a suggestion:
+// when the batch reaches that cap and still times out, the error must point at
+// splitting or reading one id at a time. Smaller batches and wake (which cannot
+// be split by id) must not get that advice.
+func TestFactsTimeoutErrorSuggestsSplittingOnlyWhenBatchBudgetIsCapped(t *testing.T) {
+	cases := []struct {
+		name       string
+		verb       string
+		flags      []string
+		wantBudget time.Duration
+		wantSplit  bool
+	}{
+		{"facts five ids below cap", factsTopic, []string{"--ids", "f_1,f_2,f_3,f_4,f_5"}, 180 * time.Second, false},
+		{"facts eight ids below cap", factsTopic, []string{"--ids", "1,2,3,4,5,6,7,8"}, 270 * time.Second, false},
+		{"facts nine ids at cap", factsTopic, []string{"--ids", "1,2,3,4,5,6,7,8,9"}, 5 * time.Minute, true},
+		{"facts ten ids capped", factsTopic, []string{"--ids", "1,2,3,4,5,6,7,8,9,10"}, 5 * time.Minute, true},
+		{"facts list has no batch to split", factsTopic, nil, defaultTimeout, false},
+		{"wake is not an id batch", wakeTopic, nil, 120 * time.Second, false},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			plan := operationTimeoutPlan(defaultTimeout, test.verb, test.flags)
+			if plan.budget != test.wantBudget || plan.splitBatch != test.wantSplit {
+				t.Fatalf("operationTimeoutPlan = {budget:%s splitBatch:%v}, want {%s %v}",
+					plan.budget, plan.splitBatch, test.wantBudget, test.wantSplit)
+			}
+			expired, cancel := context.WithDeadline(context.Background(), time.Now().Add(-time.Second))
+			defer cancel()
+			result := newExecutor(nil, defaultTimeout).interpret(context.Background(), expired, factsToolName, plan, processResult{})
+			if result == nil || !result.IsError {
+				t.Fatalf("expired deadline was not an error: %#v", result)
+			}
+			text := coretool.ResultText(result)
+			if !strings.Contains(text, "执行超时") || !strings.Contains(text, plan.budget.String()) {
+				t.Errorf("timeout text %q does not state the effective budget %s", text, plan.budget)
+			}
+			hasSplitHint := strings.Contains(text, "拆批或逐个 id 读取")
+			if hasSplitHint != test.wantSplit {
+				t.Errorf("timeout text split hint = %v, want %v: %q", hasSplitHint, test.wantSplit, text)
+			}
+		})
+	}
+}
+
+// A multi-request CLI that runs past the single-request budget must not be
+// killed early when the operation has a scaled budget. wake (3 requests) and
+// facts --ids (one per id) both outlive base here and must complete; the old
+// fixed base deadline would have terminated the fake CLI.
+func TestExecuteGivesMultiRequestCLITheirScaledBudget(t *testing.T) {
+	const base = time.Second
+	const delay = 1100 * time.Millisecond
+	cases := []struct {
+		name   string
+		tool   string
+		args   string
+		budget time.Duration
+	}{
+		{"wake", wakeToolName, `{}`, 2 * time.Second},
+		{"facts two ids", factsToolName, `{"ids":["f_1","f_2"]}`, 1500 * time.Millisecond},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			calls := 0
+			run := func(ctx context.Context, _ commandRequest) processResult {
+				calls++
+				deadline, ok := ctx.Deadline()
+				if !ok {
+					t.Fatal("runner context has no deadline")
+				}
+				remaining := time.Until(deadline)
+				if remaining > test.budget || remaining < test.budget-250*time.Millisecond {
+					t.Errorf("runner deadline leaves %s, want about %s", remaining, test.budget)
+				}
+				select {
+				case <-time.After(delay):
+					return processResult{stdout: "ok\n"}
+				case <-ctx.Done():
+					return processResult{startErr: ctx.Err()}
+				}
+			}
+			tools := toolsByName(t, newTools(run, base))
+			result, err := tools[test.tool].Execute(contextWithToolEnv("", "SAKER_BIN=/turn/saker"), test.args)
+			if err != nil {
+				t.Fatalf("Execute returned error: %v", err)
+			}
+			if result.IsError {
+				t.Fatalf("multi-request CLI was killed before its scaled budget: %s", coretool.ResultText(result))
+			}
+			if calls != 1 {
+				t.Fatalf("runner calls = %d, want 1", calls)
+			}
+			if got := coretool.ResultText(result); got != "ok\n" {
+				t.Fatalf("stdout = %q, want ok", got)
+			}
+		})
+	}
+}
+
 // The real process boundary: a helper executable receives the mapped argv, the
 // per-turn environment layered over the ambient one, and the turn work dir.
 func TestExecuteRealProcessRoundTrip(t *testing.T) {

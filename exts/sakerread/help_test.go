@@ -88,10 +88,10 @@ func TestHelpToolDefinitionListsRequiredTopicAndTopics(t *testing.T) {
 	}
 }
 
-// Every valid topic must return the exact full-mode description of that tool:
-// facts is byte-for-byte the same long text the full arm carries, and every
-// other tool matches its own description too. The lookup runs locally: no CLI call,
-// no SAKER_BIN and no SAKER_AUTH are needed, and the auth value never leaks.
+// Every valid topic must return the exact full-mode description of that tool.
+// Layered mode gives every read tool a short resident description, so help is
+// the bridge back to the complete contract. The lookup runs locally: no CLI
+// call, no SAKER_BIN and no SAKER_AUTH are needed, and auth never leaks.
 func TestHelpReturnsTheFullContractOfEveryReadTool(t *testing.T) {
 	calls := 0
 	run := func(context.Context, commandRequest) processResult {
@@ -124,8 +124,11 @@ func TestHelpReturnsTheFullContractOfEveryReadTool(t *testing.T) {
 				t.Errorf("saker_help(%s) text differs from the full %s description (got %d bytes, want %d)",
 					topic, toolName, len(text), len(want))
 			}
-			if topic != factsTopic && text != layered[toolName].Description() {
-				t.Errorf("saker_help(%s) differs from the layered description too", topic)
+			if gotLayered := layered[toolName].Description(); len(gotLayered) >= len(want) {
+				t.Errorf("layered %s description is %d bytes, want shorter than full %d bytes", toolName, len(gotLayered), len(want))
+			}
+			if text == layered[toolName].Description() {
+				t.Errorf("saker_help(%s) returned the short resident text instead of the full one", topic)
 			}
 			if strings.Contains(text, "turn-secret") {
 				t.Fatalf("saker_help(%s) leaked SAKER_AUTH", topic)
@@ -223,10 +226,10 @@ func TestLayeredFactsDescriptionKeepsHonestySemantics(t *testing.T) {
 	if len(short) >= len(long) {
 		t.Fatalf("layered facts description = %d bytes, full = %d bytes; layered must be shorter", len(short), len(long))
 	}
-	// Measured 1979 vs 4000 bytes: under half the long contract. Keep it at or
-	// under half so the A/B actually moves resident context rather than a few
-	// bytes. The short text still has to carry the v2 trailer, blocked,
-	// multi-id atomic, page/summary/evidence and pending-evidence clauses below.
+	// Keep it at or under half the long contract so layered actually moves
+	// resident context rather than a few bytes. The short text still has to
+	// carry the v2 trailer, blocked, multi-id atomic, page/summary/evidence,
+	// pending-evidence and mode-specific recovery clauses below.
 	if len(short) > len(long)/2 {
 		t.Fatalf("layered facts description = %d bytes, want at most half of the full %d bytes", len(short), len(long))
 	}

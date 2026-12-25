@@ -34,12 +34,16 @@ import (
 //
 //	UPDATE_READ_CONTRACT=1 go test ./exts/sakerread -run TestReadContractSnapshotMatchesFullModeTools -count=1
 //
-// then update docs/08-read-contract.md in Saker and rerun the Saker parity test.
+// This also refreshes the layered resident snapshot (read-contract-layered.json).
+// Then update docs/08-read-contract.md in Saker and rerun the Saker parity test.
 const (
-	readContractSnapshotPath = "testdata/read-contract.json"
-	readContractSchemaTag    = "saker-read-contract/1"
-	readContractUpdateEnv    = "UPDATE_READ_CONTRACT"
-	readContractMode         = "full"
+	readContractSnapshotPath        = "testdata/read-contract.json"
+	readContractLayeredSnapshotPath = "testdata/read-contract-layered.json"
+	readContractSchemaTag           = "saker-read-contract/1"
+	readContractLayeredSchemaTag    = "saker-read-contract-layered/1"
+	readContractUpdateEnv           = "UPDATE_READ_CONTRACT"
+	readContractMode                = "full"
+	readContractLayeredMode         = "layered"
 )
 
 // readContractToolOrder is the baseline registration order in full mode.
@@ -125,6 +129,38 @@ type readContractSnapshot struct {
 	Source  string              `json:"source"`
 	Trailer readContractTrailer `json:"trailer"`
 	Tools   []readContractTool  `json:"tools"`
+}
+
+// readContractLayeredTool pins one short resident description from the
+// SAKER_READ_HELP=layered arm. Saker now defaults to layered, so the full-only
+// snapshot above cannot lock what the model sees in production; this snapshot
+// is the harness-side golden for the seven short descriptions and saker_help.
+type readContractLayeredTool struct {
+	Name              string `json:"name"`
+	Verb              string `json:"verb"`
+	DescriptionBytes  int    `json:"description_bytes"`
+	DescriptionSHA256 string `json:"description_sha256"`
+	Description       string `json:"description"`
+}
+
+// readContractLayeredHelp pins the local saker_help tool definition mounted in
+// layered mode. It returns the full-mode text of each topic; the topic enum and
+// description are part of the resident layered surface.
+type readContractLayeredHelp struct {
+	Name              string   `json:"name"`
+	DescriptionBytes  int      `json:"description_bytes"`
+	DescriptionSHA256 string   `json:"description_sha256"`
+	Description       string   `json:"description"`
+	TopicEnum         []string `json:"topic_enum"`
+}
+
+type readContractLayeredSnapshot struct {
+	Schema                        string                    `json:"schema"`
+	Mode                          string                    `json:"mode"`
+	Source                        string                    `json:"source"`
+	ResidentDescriptionBytesTotal int                       `json:"resident_description_bytes_total"`
+	Help                          readContractLayeredHelp   `json:"help"`
+	Tools                         []readContractLayeredTool `json:"tools"`
 }
 
 // readContractFullTools returns the default full-mode tools as concrete
@@ -735,6 +771,7 @@ func TestReadContractSnapshotMatchesFullModeTools(t *testing.T) {
 			t.Fatalf("write snapshot: %v", err)
 		}
 		t.Logf("updated %s (%d bytes); keep docs/08-read-contract.md and the Saker parity test in sync", readContractSnapshotPath, len(data))
+		readContractWriteLayeredSnapshot(t)
 		return
 	}
 
@@ -948,9 +985,9 @@ func TestReadContractSnapshotFocusLayerEnumIncludesFocus(t *testing.T) {
 // saker_help to the same contract the full snapshot records: the default full
 // mode exposes no saker_help; layered mode adds exactly one; its topic enum is
 // the registered read verbs; and each topic returns the full-mode description
-// byte-for-byte (facts included), so the short resident contract can never
-// point at a second, drifting copy. Only the facts resident description and
-// tool count differ between the arms; every schema stays identical.
+// byte-for-byte, so the short resident descriptions can never point at a
+// second, drifting copy. Every read tool has a shorter resident description in
+// layered mode; every schema stays identical.
 func TestReadContractHelpMirrorsFullDescriptions(t *testing.T) {
 	full := readContractFullTools(t)
 	for _, tool := range full {
@@ -999,14 +1036,13 @@ func TestReadContractHelpMirrorsFullDescriptions(t *testing.T) {
 		if !ok {
 			t.Fatalf("layered mode is missing %s", tool.name)
 		}
-		// Only the facts resident text is layered; the other five keep the
-		// full long text, so the A/B changes one variable.
-		if tool.name == factsToolName {
-			if len(layeredTool.Description()) >= len(tool.Description()) {
-				t.Errorf("layered %s description = %d B, want shorter than full %d B", tool.name, len(layeredTool.Description()), len(tool.Description()))
-			}
-		} else if layeredTool.Description() != tool.Description() {
-			t.Errorf("layered %s description differs from full; only facts is layered in this A/B", tool.name)
+		// Every read tool has a short resident description in layered mode;
+		// saker_help returns the full text checked above.
+		if layeredTool.Description() == tool.Description() {
+			t.Errorf("layered %s description equals full; the resident text must be shortened", tool.name)
+		}
+		if len(layeredTool.Description()) >= len(tool.Description()) {
+			t.Errorf("layered %s description = %d B, want shorter than full %d B", tool.name, len(layeredTool.Description()), len(tool.Description()))
 		}
 		// The schema must not change with the help mode: the on-demand text
 		// cannot widen or drop arguments.
@@ -1031,5 +1067,176 @@ func TestReadContractHelpMirrorsFullDescriptions(t *testing.T) {
 		if got := coretool.ResultText(result); got != tool.Description() {
 			t.Errorf("%s(%s) = %d B, want the full %s description %d B", helpToolName, tool.verb, len(got), tool.name, len(tool.Description()))
 		}
+	}
+}
+
+// readContractBuildLayeredSnapshot captures the complete SAKER_READ_HELP=layered
+// resident surface: the seven short tool descriptions in registration order and
+// the local saker_help definition (description plus topic enum). It is separate
+// from the full snapshot because the full-mode loader must keep its "full"
+// baseline, while layered is now the Saker default and needs its own golden.
+func readContractBuildLayeredSnapshot(t *testing.T) readContractLayeredSnapshot {
+	t.Helper()
+	tools := newToolsForMode(nil, time.Second, readHelpModeLayered)
+	byName := make(map[string]coretool.Tool, len(tools))
+	for _, tool := range tools {
+		byName[tool.Name()] = tool
+	}
+	if len(byName) != len(readContractToolOrder)+1 {
+		t.Fatalf("layered mode registers %d tools, want %d read tools + %s", len(byName), len(readContractToolOrder), helpToolName)
+	}
+	help, ok := byName[helpToolName]
+	if !ok {
+		t.Fatalf("layered mode is missing %s", helpToolName)
+	}
+	helpDefinition := help.Definition()
+	if helpDefinition == nil || helpDefinition.InputSchema == nil {
+		t.Fatalf("%s has no definition", helpToolName)
+	}
+	var helpSchema struct {
+		Properties map[string]struct {
+			Enum []string `json:"enum"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(helpDefinition.InputSchema.Data, &helpSchema); err != nil {
+		t.Fatalf("decode %s schema: %v", helpToolName, err)
+	}
+	topics := helpSchema.Properties["topic"].Enum
+	if !slices.Equal(topics, readToolTopics) {
+		t.Fatalf("%s topic enum = %v, want %v", helpToolName, topics, readToolTopics)
+	}
+	helpDescription := help.Description()
+	helpSHA, helpSize := readContractDescriptionDigest(helpDescription)
+	snapshot := readContractLayeredSnapshot{
+		Schema: readContractLayeredSchemaTag,
+		Mode:   readContractLayeredMode,
+		Source: "exts/sakerread SAKER_READ_HELP=layered: seven short resident descriptions + saker_help (help returns the full-mode descriptions)",
+		Help: readContractLayeredHelp{
+			Name:              helpToolName,
+			DescriptionBytes:  helpSize,
+			DescriptionSHA256: helpSHA,
+			Description:       helpDescription,
+			TopicEnum:         slices.Clone(topics),
+		},
+		Tools: make([]readContractLayeredTool, 0, len(readContractToolOrder)),
+	}
+	for _, name := range readContractToolOrder {
+		tool, ok := byName[name]
+		if !ok {
+			t.Fatalf("layered mode is missing %s", name)
+		}
+		verb, ok := readContractVerbByTool[name]
+		if !ok || verb == "" {
+			t.Fatalf("no verb mapping for %s", name)
+		}
+		description := tool.Description()
+		sha, size := readContractDescriptionDigest(description)
+		snapshot.Tools = append(snapshot.Tools, readContractLayeredTool{
+			Name:              name,
+			Verb:              verb,
+			DescriptionBytes:  size,
+			DescriptionSHA256: sha,
+			Description:       description,
+		})
+		snapshot.ResidentDescriptionBytesTotal += size
+	}
+	return snapshot
+}
+
+func readContractWriteLayeredSnapshot(t *testing.T) {
+	t.Helper()
+	data, err := json.MarshalIndent(readContractBuildLayeredSnapshot(t), "", "  ")
+	if err != nil {
+		t.Fatalf("marshal layered snapshot: %v", err)
+	}
+	data = append(data, '\n')
+	if err := os.MkdirAll(filepath.Dir(readContractLayeredSnapshotPath), 0o755); err != nil {
+		t.Fatalf("create testdata dir: %v", err)
+	}
+	if err := os.WriteFile(readContractLayeredSnapshotPath, data, 0o644); err != nil {
+		t.Fatalf("write layered snapshot: %v", err)
+	}
+	t.Logf("updated %s (%d bytes)", readContractLayeredSnapshotPath, len(data))
+}
+
+// TestReadContractLayeredSnapshotMatchesLayeredTools is the harness-side golden
+// for the default Saker layered surface. The full snapshot alone cannot lock
+// the short resident descriptions or saker_help; this test fails on any drift
+// and refreshes together with the full snapshot via UPDATE_READ_CONTRACT=1.
+func TestReadContractLayeredSnapshotMatchesLayeredTools(t *testing.T) {
+	got := readContractBuildLayeredSnapshot(t)
+	data, err := json.MarshalIndent(got, "", "  ")
+	if err != nil {
+		t.Fatalf("marshal layered snapshot: %v", err)
+	}
+	data = append(data, '\n')
+	if os.Getenv(readContractUpdateEnv) == "1" {
+		readContractWriteLayeredSnapshot(t)
+		return
+	}
+	want, err := os.ReadFile(readContractLayeredSnapshotPath)
+	if err != nil {
+		t.Fatalf("read layered snapshot: %v (generate it with %s=1 go test ./exts/sakerread -run TestReadContractLayeredSnapshotMatchesLayeredTools -count=1)", err, readContractUpdateEnv)
+	}
+	if !bytes.Equal(data, want) {
+		t.Fatalf("layered read contract differs from %s; refresh with %s=1 go test ./exts/sakerread -run 'TestReadContract(Layered)?SnapshotMatches' -count=1, then update the Saker layered parity guard",
+			readContractLayeredSnapshotPath, readContractUpdateEnv)
+	}
+	t.Logf("layered read contract snapshot: %d tools, %d resident bytes + saker_help %d bytes (%d snapshot bytes)",
+		len(got.Tools), got.ResidentDescriptionBytesTotal, got.Help.DescriptionBytes, len(want))
+}
+
+// TestReadContractLayeredSnapshotIsSelfConsistent validates the layered golden
+// without relying on live constructors, so a hand-edited or stale snapshot
+// cannot pass the cross-repo guard with false data.
+func TestReadContractLayeredSnapshotIsSelfConsistent(t *testing.T) {
+	raw, err := os.ReadFile(readContractLayeredSnapshotPath)
+	if err != nil {
+		t.Fatalf("read layered snapshot: %v", err)
+	}
+	var snapshot readContractLayeredSnapshot
+	if err := json.Unmarshal(raw, &snapshot); err != nil {
+		t.Fatalf("decode layered snapshot: %v", err)
+	}
+	if snapshot.Schema != readContractLayeredSchemaTag {
+		t.Fatalf("layered snapshot schema = %q, want %q", snapshot.Schema, readContractLayeredSchemaTag)
+	}
+	if snapshot.Mode != readContractLayeredMode {
+		t.Fatalf("layered snapshot mode = %q, want %q", snapshot.Mode, readContractLayeredMode)
+	}
+	if len(snapshot.Tools) != len(readContractToolOrder) {
+		t.Fatalf("layered snapshot has %d tools, want %d", len(snapshot.Tools), len(readContractToolOrder))
+	}
+	total := 0
+	for i, tool := range snapshot.Tools {
+		if tool.Name != readContractToolOrder[i] {
+			t.Fatalf("layered snapshot tool %d = %q, want %q", i, tool.Name, readContractToolOrder[i])
+		}
+		if tool.Verb != readContractVerbByTool[tool.Name] {
+			t.Fatalf("layered snapshot %s verb = %q, want %q", tool.Name, tool.Verb, readContractVerbByTool[tool.Name])
+		}
+		sha, size := readContractDescriptionDigest(tool.Description)
+		if tool.DescriptionSHA256 != sha || tool.DescriptionBytes != size {
+			t.Errorf("layered snapshot %s description digest/bytes do not match its text (recorded %d B/%s, actual %d B/%s)",
+				tool.Name, tool.DescriptionBytes, tool.DescriptionSHA256, size, sha)
+		}
+		if tool.Description == "" {
+			t.Errorf("layered snapshot %s has an empty description", tool.Name)
+		}
+		total += size
+	}
+	if snapshot.ResidentDescriptionBytesTotal != total {
+		t.Errorf("layered snapshot resident total = %d, want %d from tool texts", snapshot.ResidentDescriptionBytesTotal, total)
+	}
+	if snapshot.Help.Name != helpToolName {
+		t.Errorf("layered snapshot help name = %q, want %q", snapshot.Help.Name, helpToolName)
+	}
+	if !slices.Equal(snapshot.Help.TopicEnum, readToolTopics) {
+		t.Errorf("layered snapshot help topic enum = %v, want %v", snapshot.Help.TopicEnum, readToolTopics)
+	}
+	helpSHA, helpSize := readContractDescriptionDigest(snapshot.Help.Description)
+	if snapshot.Help.DescriptionSHA256 != helpSHA || snapshot.Help.DescriptionBytes != helpSize {
+		t.Errorf("layered snapshot help description digest/bytes do not match its text (recorded %d B/%s, actual %d B/%s)",
+			snapshot.Help.DescriptionBytes, snapshot.Help.DescriptionSHA256, helpSize, helpSHA)
 	}
 }

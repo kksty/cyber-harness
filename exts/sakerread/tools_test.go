@@ -289,25 +289,35 @@ func TestToolDescriptionsPinTheReadContractClarifications(t *testing.T) {
 }
 
 // fullDescriptionBaseline pins the seven full-mode descriptions to the exact
-// bytes the model sees (read-contract-v2 plus the goal/declared-evidence/focus/
-// review/version clarifications; previously harness 3c6b2060). The default arm
-// of the A/B must not move: SAKER_READ_HELP unset or any value other than
-// "layered" keeps these strings, and saker_help returns them verbatim. Update
-// this table only for an intentional contract change, and together with the
-// parity fixture that records the same contract.
+// bytes the model sees. The default arm must not move accidentally:
+// SAKER_READ_HELP unset or any value other than "layered" keeps these strings,
+// and saker_help returns them verbatim. Update this table only for an
+// intentional contract change, and together with the snapshot that records the
+// same contract.
 var fullDescriptionBaseline = []struct {
 	name   string
 	bytes  int
 	sha256 string
 }{
 	{boardToolName, 1762, "467ba9b4f1f583de8cb48581f627fce070abba4daa675a61cc9eea487372b5be"},
-	{wakeToolName, 1240, "155cacaa264c8f552d66acb0cba786c5c95b070e1d5a85f4a24b88f10e89685c"},
-	{focusToolName, 2156, "376261fb36bd0d90ad9c897ec28bf3ab73e239a0ba0f40e0f4aeff4aa246e49d"},
-	{factsToolName, 6456, "9efbcb9e4f9a022b3a56872f8f445c63bcb919c64e615ace57bd42ea6dde9d61"},
+	{wakeToolName, 1270, "53363b89e5a16bcb04577da4d0710e0ecff71f054948a6910696be9841877c0b"},
+	{focusToolName, 2603, "552cb08720d5b754277957d8f566b79fc8874113d8c79975c2fee3a24bdaf41b"},
+	{factsToolName, 6799, "8a63a5c76b503de4e5f2ac2eaf19fb2019bbc10bedd7ddd3f1a6cd6841cbadf6"},
 	{changesToolName, 1431, "664d71033697097253b1191b8218b41d87df6978d7ebf9d2bfbd5d9f6af7ce21"},
-	{readinessToolName, 2121, "eb29d14ab094f54f5bddd63101391791ad16e3d265a772896a9aee39c5ce7a27"},
-	{playbooksToolName, 3035, "2c9500aa842b1c5cf0738f767fa3b1c81ca423be4b39d51842a59185ef3ddcfa"},
+	{readinessToolName, 2211, "d84d669a7403e42a156af7629fda176a4fe37b97297b2856130fd72417fdd1f7"},
+	{playbooksToolName, 3352, "1f4c581b7a20e39f4828b241835580fcc3f9829a2c9c7f8fd1745b410966dfda"},
 }
+
+// layeredDescriptionBaseline pins the layered resident surface that Saker now
+// uses by default. Exact bytes/sha for all seven tools and saker_help live in
+// testdata/read-contract-layered.json; these totals are a second, cheap guard
+// so a silent growth in the resident text fails even before reading the
+// snapshot. Update together with the layered snapshot after an intentional
+// contract change.
+const (
+	layeredResidentDescriptionTotal = 9948
+	layeredHelpDescriptionBytes     = 385
+)
 
 // The default surface is the A arm of the A/B: seven read tools, no saker_help,
 // and the full descriptions recorded above byte for byte.
@@ -350,15 +360,22 @@ func TestNewToolsStaysFullWhenEnvIsLayered(t *testing.T) {
 	if _, ok := byName[helpToolName]; ok {
 		t.Fatal("newTools must not register saker_help")
 	}
-	if got := byName[factsToolName].Description(); got != factsToolDescription {
-		t.Fatalf("newTools facts description = %d bytes, want the full %d bytes", len(got), len(factsToolDescription))
+	for _, name := range readToolNames {
+		topic := strings.TrimPrefix(name, sakerToolPrefix)
+		full, ok := readToolContract(topic)
+		if !ok {
+			t.Fatalf("no full contract for %s", name)
+		}
+		if got := byName[name].Description(); got != full {
+			t.Fatalf("newTools %s description = %d bytes, want the full %d bytes", name, len(got), len(full))
+		}
 	}
 }
 
-// Layered mode is the B arm: the tools plus saker_help; only saker_facts gets
-// the short resident contract, the other descriptions stay identical, the facts
-// schema is untouched, and the new saker_help carries a short description.
-func TestLayeredModeShortensOnlyFactsAndAddsHelp(t *testing.T) {
+// Layered mode is the B arm: all seven read tools carry short resident
+// descriptions that point at saker_help, every schema is untouched, and the
+// added saker_help carries a short description and returns the full contract.
+func TestLayeredModeShortensAllDescriptionsAndAddsHelp(t *testing.T) {
 	full := toolsByName(t, newTools(nil, time.Second))
 	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))
 	if len(layered) != len(readToolNames)+1 {
@@ -377,26 +394,320 @@ func TestLayeredModeShortensOnlyFactsAndAddsHelp(t *testing.T) {
 		t.Fatalf("saker_help description = %q, want the short help description", help.Description())
 	}
 	for _, name := range readToolNames {
-		if name == factsToolName {
-			continue
+		topic := strings.TrimPrefix(name, sakerToolPrefix)
+		layeredTool, ok := layered[name]
+		if !ok {
+			t.Fatalf("layered mode is missing %s", name)
 		}
-		if got, want := layered[name].Description(), full[name].Description(); got != want {
-			t.Errorf("%s description changed in layered mode; only saker_facts may be shortened", name)
+		want := readToolDescriptionForMode(topic, readHelpModeLayered)
+		if got := layeredTool.Description(); got != want {
+			t.Errorf("%s layered description is not the layered resident contract", name)
+		}
+		if layeredTool.Description() == full[name].Description() {
+			t.Errorf("%s description was not shortened in layered mode", name)
+		}
+		if len(layeredTool.Description()) >= len(full[name].Description()) {
+			t.Errorf("layered %s description is %d bytes, not shorter than full %d bytes",
+				name, len(layeredTool.Description()), len(full[name].Description()))
+		}
+		if got, want := string(layeredTool.Definition().InputSchema.Data), string(full[name].Definition().InputSchema.Data); got != want {
+			t.Errorf("%s schema changed between full and layered mode:\n got: %s\nwant: %s", name, got, want)
 		}
 	}
-	factsLayered := layered[factsToolName]
-	if factsLayered.Description() != factsLayeredDescription {
+	if layered[factsToolName].Description() != factsLayeredDescription {
 		t.Fatal("layered saker_facts does not use the short resident contract")
-	}
-	if len(factsLayered.Description()) >= len(full[factsToolName].Description()) {
-		t.Fatalf("layered facts description is %d bytes, not shorter than the full %d bytes",
-			len(factsLayered.Description()), len(full[factsToolName].Description()))
-	}
-	if got, want := string(factsLayered.Definition().InputSchema.Data), string(full[factsToolName].Definition().InputSchema.Data); got != want {
-		t.Fatalf("layered saker_facts schema changed:\n got: %s\nwant: %s", got, want)
 	}
 	if string(help.Definition().InputSchema.Data) == "" {
 		t.Fatal("saker_help has no input schema")
+	}
+}
+
+// The short resident descriptions are the only contract the model sees before
+// it decides to call saker_help. Each must still identify itself as read-only,
+// carry the same trailer/error vocabulary, and name its own saker_help topic;
+// the complete field rules stay available on demand.
+func TestLayeredDescriptionsKeepResidentContract(t *testing.T) {
+	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))
+	full := toolsByName(t, newTools(nil, time.Second))
+	fullTotal, layeredTotal := 0, 0
+	for _, name := range readToolNames {
+		topic := strings.TrimPrefix(name, sakerToolPrefix)
+		desc := layered[name].Description()
+		fullTotal += len(full[name].Description())
+		layeredTotal += len(desc)
+		t.Logf("%s layered description: %d bytes (full %d)", name, len(desc), len(full[name].Description()))
+		for _, want := range []string{
+			"只读", "type=…", "truncated", "dropped", "has_more", "next_cursor",
+			"错误文本", "仅 Saker 会话可用", "saker_help({topic:\"" + topic + "\"})",
+		} {
+			if !strings.Contains(desc, want) {
+				t.Errorf("layered %s description is missing %q", name, want)
+			}
+		}
+		for _, forbidden := range []string{"curl", "bash", "Authorization", "Bearer", "令牌", "tool.result"} {
+			if strings.Contains(desc, forbidden) {
+				t.Errorf("layered %s description carries %q", name, forbidden)
+			}
+		}
+	}
+	t.Logf("descriptions total: full=%d layered=%d", fullTotal, layeredTotal)
+	if layeredTotal != layeredResidentDescriptionTotal {
+		t.Errorf("layered descriptions total = %d bytes, baseline is %d", layeredTotal, layeredResidentDescriptionTotal)
+	}
+	if got := len(layered[helpToolName].Description()); got != layeredHelpDescriptionBytes {
+		t.Errorf("saker_help description = %d bytes, baseline is %d", got, layeredHelpDescriptionBytes)
+	}
+	if layeredTotal >= fullTotal*3/5 {
+		t.Errorf("layered descriptions total %d bytes, want well under full %d bytes (less than 60%%)", layeredTotal, fullTotal)
+	}
+}
+
+// Moving field details on demand must not move the honesty-critical clauses
+// out of the resident text: a model can misread truncated limits, withheld or
+// missing rows, version axes, or playbook provenance without ever calling
+// saker_help. These are the shortest resident versions of those clauses, while
+// the full text keeps the complete field-by-field contract.
+func TestLayeredDescriptionsKeepHonestyClauses(t *testing.T) {
+	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))
+	want := map[string][]string{
+		boardToolName: {
+			"type=limits（服务端 top-N，不是显示裁剪）",
+			"goals 计数是账本真实总数，不是截断列表长度",
+			"fact/intent 行只是索引",
+		},
+		wakeToolName: {
+			"intent 始终可选",
+			"无 SAKER_SELF 时只跳过 focus/readiness，仍返回 board",
+			"integrity=not_checked 不是通过",
+			"游标属于 saker_focus、不能传回 wake",
+			"truncated=true 时不续读",
+		},
+		focusToolName: {
+			"premises_query 是项目面 HTTP 路径",
+			"不是 saker_focus 的工具参数",
+			"withheld=true 行不是空事实/不存在",
+			"missing 不是未加载",
+			"temperature 只是引用原因、不代表为真或已有证据",
+			"claim_version 与 record_version 不是同一计数",
+			"hot+warm（不含 cold）",
+		},
+		changesToolName: {
+			"version 是该事件写行后的记录版本（事件版本）",
+			"不是当前记录的 record_version，也不是断言的 claim_version",
+			"不打印字段值或 title",
+		},
+		readinessToolName: {
+			"premise_out_of_scope=true 仅跨目标前提",
+			"integrity=not_checked 不是通过",
+			"withdrawn/missing 行不是空或不存在",
+			"evidence 是已登记证据数",
+		},
+		playbooksToolName: {
+			"列表行只是索引",
+			"source_changed/content_changed=true 表示原确认不再被当前来源/内容支持",
+			"tactic_reference=true 只作打法参考、不是当前目标前提",
+			"历史经验，不是当前事实或前提",
+		},
+	}
+	for name, clauses := range want {
+		for _, clause := range clauses {
+			if !strings.Contains(layered[name].Description(), clause) {
+				t.Errorf("layered %s description lost honesty clause %q", name, clause)
+			}
+		}
+	}
+}
+
+// saker_focus counts may carry premises_query. It is a project-side HTTP path
+// to fetch the mounted premises, not a saker_focus argument: the model must
+// not pass it to the tool, which rejects it as an unknown parameter.
+func TestFocusDescriptionExplainsPremisesQueryIsAProjectHTTPPath(t *testing.T) {
+	full := toolsByName(t, newTools(nil, time.Second))[focusToolName]
+	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))[focusToolName]
+	helpResult, err := newHelpTool().Execute(context.Background(), `{"topic":"focus"}`)
+	if err != nil || helpResult.IsError {
+		t.Fatalf("saker_help(focus) = %v, %v", helpResult, err)
+	}
+	for source, text := range map[string]string{
+		"full": full.Description(), "layered": layered.Description(), "help": coretool.ResultText(helpResult),
+	} {
+		for _, want := range []string{
+			"premises_query", "项目面 HTTP 路径", "$SAKER_BATTLE", "/api",
+			"不是 saker_focus 的工具参数",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s focus description is missing premises_query clause %q", source, want)
+			}
+		}
+	}
+	var schema struct {
+		Properties map[string]any `json:"properties"`
+	}
+	if err := json.Unmarshal(full.Definition().InputSchema.Data, &schema); err != nil {
+		t.Fatalf("decode focus schema: %v", err)
+	}
+	if _, ok := schema.Properties["premises_query"]; ok {
+		t.Fatal("focus schema exposes premises_query as a tool parameter")
+	}
+	if _, err := focusFlags(`{"premises_query":"/api/graph?root=intent:in_1"}`); err == nil || !strings.Contains(err.Error(), "未知参数") {
+		t.Fatalf("focusFlags accepted premises_query as a parameter: %v", err)
+	}
+}
+
+// focus and readiness resolve an omitted intent from SAKER_SELF inside the
+// CLI; when SAKER_SELF is empty the CLI errors. The resident text, schema and
+// help must all say that intent is optional only under a non-empty SAKER_SELF;
+// wake is different because it still returns the board and skips the sections.
+func TestFocusAndReadinessIntentIsOptionalOnlyWithSakerSelf(t *testing.T) {
+	full := toolsByName(t, newTools(nil, time.Second))
+	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))
+	help := newHelpTool()
+	for _, topic := range []string{focusTopic, readinessTopic} {
+		name := sakerToolPrefix + topic
+		helpResult, err := help.Execute(context.Background(), `{"topic":"`+topic+`"}`)
+		if err != nil || helpResult.IsError {
+			t.Fatalf("saker_help(%s) = %v, %v", topic, helpResult, err)
+		}
+		for source, text := range map[string]string{
+			"full": full[name].Description(), "layered": layered[name].Description(), "help": coretool.ResultText(helpResult),
+		} {
+			for _, want := range []string{"仅当 SAKER_SELF 非空时可省略", "SAKER_SELF 为空时必填", "CLI 报错"} {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s %s description is missing intent clause %q", source, name, want)
+				}
+			}
+		}
+		var schema struct {
+			Properties map[string]struct {
+				Description string `json:"description"`
+			} `json:"properties"`
+		}
+		if err := json.Unmarshal(full[name].Definition().InputSchema.Data, &schema); err != nil {
+			t.Fatalf("decode %s schema: %v", name, err)
+		}
+		intentDescription := schema.Properties["intent"].Description
+		for _, want := range []string{"仅当 SAKER_SELF 非空时可省略", "SAKER_SELF 为空时必填", "CLI 报错"} {
+			if !strings.Contains(intentDescription, want) {
+				t.Errorf("%s intent schema description is missing %q: %q", name, want, intentDescription)
+			}
+		}
+	}
+	wake := full[wakeToolName]
+	for _, want := range []string{"intent 始终可选", "仍返回 board"} {
+		if !strings.Contains(wake.Description(), want) {
+			t.Errorf("wake description is missing %q", want)
+		}
+	}
+	if !strings.Contains(string(wake.Definition().InputSchema.Data), "始终可选") {
+		t.Error("wake intent schema does not say intent is always optional")
+	}
+}
+
+// The generic pagination rule ("truncated -> smaller limit") does not hold for
+// facts ids mode or playbooks id mode: those are not server-paginated and the
+// list limit is ignored/rejected. Both full and layered descriptions must give
+// the mode-specific recovery: list limit, multi-id split, single-id windows,
+// and playbooks doc_offset beyond next_offset.
+func TestDescriptionsStateModeSpecificTruncationRecovery(t *testing.T) {
+	full := toolsByName(t, newTools(nil, time.Second))
+	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))
+	help := newHelpTool()
+	fullWants := map[string][]string{
+		factsToolName: {
+			"截断恢复按模式",
+			"列表模式 truncated=true 时 next_cursor 为空、保持过滤参数换小 limit 重试",
+			"ids 模式无服务端分页且忽略 limit/cursor（has_more=false、next_cursor 为空）",
+			"多 id 预览 truncated=true 时拆批或逐个传 id（换 limit 无效）",
+			"单 id truncated=true 时按 next_offset 用 doc_offset/doc_limit 或 evidence_offset/evidence_limit 续读，不要拆 ids",
+			"多 id 批量读取的总预算上限为 5 分钟",
+			"达到上限仍超时会终止 CLI，届时拆批或逐个 id 读取",
+		},
+		playbooksToolName: {
+			"截断恢复按模式",
+			"列表模式 truncated=true 时 next_cursor 为空、保持过滤参数换小 limit 重试",
+			"id 模式无服务端分页（has_more=false、next_cursor 为空），不能用列表 limit/cursor 续读（同时给会报参数冲突）",
+			"正文按 next_offset 续读",
+			"首次读正文不要传 doc_limit",
+			"续读时把上一页 next_offset 原样填进 doc_offset",
+		},
+	}
+	layeredWants := map[string][]string{
+		factsToolName: {
+			"列表模式保持过滤换小 limit 重试",
+			"ids 模式无服务端分页、忽略 limit/cursor",
+			"多 id 预览截断则拆批/逐个读",
+			"单 id 截断按 next_offset 用 doc_offset/doc_limit 或 evidence_offset/evidence_limit 续读，不要拆 ids",
+			"多 id 批量总预算上限 5 分钟，达到上限仍超时须拆批或逐个读",
+		},
+		playbooksToolName: {
+			"列表模式 truncated=true 时保持其他参数换小 limit 重试",
+			"id 模式无服务端分页",
+			"与列表参数（含 limit/cursor）互斥、同时给会报错，不能用列表 limit 续读",
+			"正文按 next_offset 原样传 doc_offset 续读，首次省略 doc_limit",
+		},
+	}
+	for _, name := range []string{factsToolName, playbooksToolName} {
+		topic := strings.TrimPrefix(name, sakerToolPrefix)
+		helpResult, err := help.Execute(context.Background(), `{"topic":"`+topic+`"}`)
+		if err != nil || helpResult.IsError {
+			t.Fatalf("saker_help(%s) = %v, %v", topic, helpResult, err)
+		}
+		for source, text := range map[string]string{
+			"full": full[name].Description(), "help": coretool.ResultText(helpResult),
+		} {
+			for _, want := range fullWants[name] {
+				if !strings.Contains(text, want) {
+					t.Errorf("%s %s description is missing recovery clause %q", source, name, want)
+				}
+			}
+		}
+		for _, want := range layeredWants[name] {
+			if !strings.Contains(layered[name].Description(), want) {
+				t.Errorf("layered %s description is missing recovery clause %q", name, want)
+			}
+		}
+	}
+}
+
+// A long facts --ids batch is bounded by a 5-minute total CLI budget; when the
+// cap is reached the model must split the batch or read one id at a time, not
+// retry the same oversized call. The full text, saker_help(facts), the layered
+// resident text and the ids schema all state the cap and the recovery.
+func TestFactsIDBatchTimeoutBudgetIsStatedInDescriptionHelpAndSchema(t *testing.T) {
+	full := toolsByName(t, newTools(nil, time.Second))[factsToolName]
+	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))[factsToolName]
+	helpResult, err := newHelpTool().Execute(context.Background(), `{"topic":"facts"}`)
+	if err != nil || helpResult.IsError {
+		t.Fatalf("saker_help(facts) = %v, %v", helpResult, err)
+	}
+	for source, text := range map[string]string{
+		"full": full.Description(), "help": coretool.ResultText(helpResult),
+	} {
+		for _, want := range []string{
+			"多 id 批量读取的总预算上限为 5 分钟",
+			"达到上限仍超时会终止 CLI，届时拆批或逐个 id 读取",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s facts description is missing timeout-budget clause %q", source, want)
+			}
+		}
+	}
+	if !strings.Contains(layered.Description(), "多 id 批量总预算上限 5 分钟，达到上限仍超时须拆批或逐个读") {
+		t.Error("layered facts description is missing the 5-minute ids batch budget recovery")
+	}
+	var schema struct {
+		Properties map[string]struct {
+			Description string `json:"description"`
+		} `json:"properties"`
+	}
+	if err := json.Unmarshal(full.Definition().InputSchema.Data, &schema); err != nil {
+		t.Fatalf("decode facts schema: %v", err)
+	}
+	idsDescription := schema.Properties["ids"].Description
+	for _, want := range []string{"多 id 批量总预算上限 5 分钟", "达到上限时拆批或逐个读取"} {
+		if !strings.Contains(idsDescription, want) {
+			t.Errorf("facts ids schema description is missing %q: %q", want, idsDescription)
+		}
 	}
 }
 
@@ -582,6 +893,7 @@ func TestInvalidArgumentsAreRejectedBeforeRunningTheCLI(t *testing.T) {
 		want      string
 	}{
 		{"unknown focus field", focusToolName, `{"layers":"cold"}`, "未知参数"},
+		{"premises_query is not a tool argument", focusToolName, `{"premises_query":"/api/graph?root=intent:in_1"}`, "未知参数"},
 		{"unknown board field", boardToolName, `{"verbose":true}`, "未知参数"},
 		{"ids wrong type", factsToolName, `{"ids":"f_1,f_2"}`, "参数 JSON 无效"},
 		{"negative limit", focusToolName, `{"limit":-1}`, "limit 必须是非负整数"},
@@ -607,6 +919,9 @@ func TestInvalidArgumentsAreRejectedBeforeRunningTheCLI(t *testing.T) {
 		{"playbooks negative limit", playbooksToolName, `{"limit":-1}`, "limit 必须是非负整数"},
 		{"playbooks id plus list field", playbooksToolName, `{"id":"pb_1","archived":"exclude"}`, "不能同时给列表参数"},
 		{"playbooks id plus q", playbooksToolName, `{"id":"pb_1","q":"redis"}`, "不能同时给列表参数"},
+		{"playbooks id plus limit", playbooksToolName, `{"id":"pb_1","limit":3}`, "不能同时给列表参数"},
+		{"playbooks id plus cursor", playbooksToolName, `{"id":"pb_1","cursor":"c"}`, "不能同时给列表参数"},
+		{"playbooks id plus intent", playbooksToolName, `{"id":"pb_1","intent":"in_1"}`, "不能同时给列表参数"},
 		{"playbooks recall plus table filter", playbooksToolName, `{"intent":"in_1","status":"candidate"}`, "召回模式不使用"},
 		{"playbooks invalid status", playbooksToolName, `{"status":"unknown"}`, "status 只能是"},
 		{"playbooks invalid archived", playbooksToolName, `{"archived":"maybe"}`, "archived 只能是"},

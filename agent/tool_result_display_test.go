@@ -201,12 +201,18 @@ func TestModelToolResultKeepsHeadAndTailForSingleLineJSON(t *testing.T) {
 	}
 	lower := strings.ToLower(model)
 	for _, want := range []string{
-		"display truncation", "incomplete",
+		"display cut", "incomplete",
 		"not tool pagination/completion status",
-		"tool.result event",
+		"if read-only/replayable, retry narrower",
+		"smaller page/limit/filter/target", "else no auto-rerun",
 	} {
 		if !strings.Contains(lower, want) {
 			t.Errorf("marker does not state %q: %q", want, model)
+		}
+	}
+	for _, forbidden := range []string{"tool.result", "event"} {
+		if strings.Contains(lower, forbidden) {
+			t.Errorf("marker leaks the internal %q reference without a model-readable path: %q", forbidden, model)
 		}
 	}
 	if json.Valid([]byte(model)) {
@@ -231,6 +237,77 @@ func TestModelToolResultKeepsHeadAndTailForSingleLineJSON(t *testing.T) {
 		t.Fatalf("projection does not keep the raw head and tail: %q", model)
 	}
 	t.Logf("single-line JSON projection: head=%d bytes tail=%d bytes", len(head), len(tail))
+}
+
+// The display marker sits in the model's context, so it must name an action
+// the model can actually take, and it must be safe for every tool that can
+// produce a result. Re-running narrower is only safe when the tool is
+// read-only or safely replayable; for a write or one-shot side-effect tool the
+// model must not rerun automatically. The complete original exists only in the
+// internal tool.result event and no model-facing tool reads it; pointing at
+// that event is a dead end. Every tier that has room for advice must carry the
+// read-only/replayable condition without promising a nonexistent tool or
+// event reader.
+func TestDisplayTruncationMarkersGiveConditionalRecoveryWithoutInternalEvent(t *testing.T) {
+	all := []string{
+		displayMarkerFull, displayMarkerShort, displayMarkerCompact,
+		displayMarkerTiny, displayMarkerMini, displayMarkerMinimal,
+	}
+	for _, marker := range all {
+		lower := strings.ToLower(marker)
+		for _, forbidden := range []string{"tool.result", "event", "see event"} {
+			if strings.Contains(lower, forbidden) {
+				t.Errorf("display marker %q leaks internal reference %q", marker, forbidden)
+			}
+		}
+	}
+	for _, marker := range []string{displayMarkerFull, displayMarkerShort, displayMarkerCompact, displayMarkerTiny, displayMarkerMini} {
+		if !strings.Contains(strings.ToLower(marker), "read-only") {
+			t.Errorf("display marker %q does not qualify recovery by read-only/replayable", marker)
+		}
+		if strings.Contains(marker, "Re-run narrower") {
+			t.Errorf("display marker %q still gives unconditional rerun advice", marker)
+		}
+	}
+	for _, marker := range []string{displayMarkerFull, displayMarkerShort} {
+		for _, want := range []string{"If read-only/replayable", "smaller page/limit/filter/target", "middle omitted"} {
+			if !strings.Contains(marker, want) {
+				t.Errorf("display marker %q does not tell the model how to recover (%q)", marker, want)
+			}
+		}
+	}
+	for _, marker := range []string{displayMarkerFull, displayMarkerShort, displayMarkerCompact} {
+		if !strings.Contains(marker, "no auto-rerun") && !strings.Contains(marker, "do not rerun automatically") {
+			t.Errorf("display marker %q does not say writes must not rerun automatically", marker)
+		}
+	}
+	for _, marker := range []string{displayMarkerCompact, displayMarkerTiny} {
+		if !strings.Contains(marker, "only if read-only/replayable") {
+			t.Errorf("display marker %q lacks the conditional-only recovery wording", marker)
+		}
+	}
+	if !strings.Contains(displayMarkerMini, "no auto-rerun unless read-only") {
+		t.Errorf("mini display marker %q lost the no-auto-rerun safety", displayMarkerMini)
+	}
+
+	// Keep the tier thresholds compatible with the explicit markers: normal
+	// budgets still get the explanatory text, tiny budgets get a short marker.
+	for _, tc := range []struct {
+		budget int
+		want   string
+	}{
+		{512, displayMarkerFull},
+		{312, displayMarkerShort},
+		{256, displayMarkerCompact},
+		{128, displayMarkerTiny},
+		{96, displayMarkerTiny},
+		{64, displayMarkerMini},
+		{32, displayMarkerMinimal},
+	} {
+		if got, _ := selectDisplayMarker(tc.budget); got != tc.want {
+			t.Errorf("selectDisplayMarker(%d) = %q, want %q", tc.budget, got, tc.want)
+		}
+	}
 }
 
 func TestModelToolResultKeepsHeadAndTailForMultilineText(t *testing.T) {
@@ -416,10 +493,10 @@ func TestModelToolResultHugeMiddleLineKeepsPrefixAndSuffix(t *testing.T) {
 		t.Fatalf("no display marker: %q", model)
 	}
 	for _, want := range []string{
-		"错误码(code): http_503",       // head keeps the short lines
-		"原因(reason): 上游暂不可用",     // head keeps the prefix of the huge line
-		"末尾原因：本次未返回任何条目。", // tail keeps the suffix of the huge line
-		"未知: snapshot_version",       // tail keeps the trailing short line
+		"错误码(code): http_503",  // head keeps the short lines
+		"原因(reason): 上游暂不可用",   // head keeps the prefix of the huge line
+		"末尾原因：本次未返回任何条目。",      // tail keeps the suffix of the huge line
+		"未知: snapshot_version", // tail keeps the trailing short line
 	} {
 		if !strings.Contains(model, want) {
 			t.Fatalf("missing %q in projection (%d bytes):\n%s", want, len(model), model)
