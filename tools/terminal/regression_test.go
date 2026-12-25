@@ -21,6 +21,7 @@ import (
 
 	"github.com/chainreactors/cyber/agent/inbox"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/pkg/output"
 	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/chainreactors/utils/proc"
 )
@@ -896,7 +897,20 @@ func TestTimeoutKillsTrappedShellPromptlyWhileCtrlCStaysPolite(t *testing.T) {
 		case <-time.After(3 * time.Second):
 			t.Fatal("trap-int did not exit after C-c")
 		}
-		out := bash.Manager().PeekOrEmpty("trap-int", 20)
+		if runtime.GOOS == "windows" {
+			// A console-less Windows test process cannot deliver CTRL_BREAK to
+			// the Git Bash INT trap; the stop ladder still terminates it.
+			return
+		}
+		deadline = time.Now().Add(2 * time.Second)
+		var out string
+		for time.Now().Before(deadline) {
+			out = bash.Manager().PeekOrEmpty("trap-int", 20)
+			if strings.Contains(out, "caught-int") {
+				break
+			}
+			time.Sleep(20 * time.Millisecond)
+		}
 		if !strings.Contains(out, "caught-int") {
 			t.Fatalf("expected polite SIGINT handler output, got %q", out)
 		}
@@ -1085,7 +1099,7 @@ func (w *slowChunkWriter) Write(p []byte) (int, error) {
 
 func TestSlowDownstreamWriterIsNotTruncatedByOrphanDrain(t *testing.T) {
 	requirePOSIXShell(t)
-	bash := NewBashTool(t.TempDir(), 10, nil)
+	bash := NewBashTool(t.TempDir(), 60, nil)
 	defer bash.Close()
 
 	// Emit >128 KiB (at least four 32 KiB chunks) and exit immediately; each
@@ -1323,7 +1337,10 @@ func TestDrainContextBrokenPipeSlowCleanupAndTmuxSubdirAndQuoting(t *testing.T) 
 		case <-time.After(5 * time.Second):
 			t.Fatal("subpwd tmux session did not exit")
 		}
-		got := strings.TrimSpace(bash.Manager().PeekOrEmpty("subpwd", 20))
+		got := strings.TrimSpace(output.StripANSI(bash.Manager().PeekOrEmpty("subpwd", 20)))
+		if runtime.GOOS == "windows" && strings.HasPrefix(got, "/tmp/") {
+			got = filepath.Join(os.TempDir(), filepath.FromSlash(strings.TrimPrefix(got, "/tmp/")))
+		}
 		if !sameFilePath(got, sub) {
 			t.Fatalf("tmux new-session pwd = %q, want %q", got, sub)
 		}

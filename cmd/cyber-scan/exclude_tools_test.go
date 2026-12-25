@@ -142,11 +142,10 @@ func TestExcludedIOAOmitsAgentSurface(t *testing.T) {
 	}
 }
 
-// Excluding "benchmark" skips the OKF extension and builds the scanner
-// extension without the benchmark contract, while the tool surface (pseudo-
-// commands, scanners, mounts) stays installed. Unset keeps the current
-// composition.
-func TestExcludedBenchmarkRemovesOKFAndBenchmarkContract(t *testing.T) {
+// The embedded role skips the OKF extension and builds the scanner extension
+// without the benchmark contract, while the tool surface (pseudo-commands,
+// scanners, mounts) stays installed. Unset keeps the benchmark composition.
+func TestEmbeddedAgentRoleRemovesOKFAndBenchmarkContract(t *testing.T) {
 	engines := func() config {
 		c := minimalConfig(&agentsession.Config{})
 		c.Base.SkipEngines = false
@@ -154,15 +153,16 @@ func TestExcludedBenchmarkRemovesOKFAndBenchmarkContract(t *testing.T) {
 	}
 
 	t.Setenv(excludeToolsEnv, "")
+	t.Setenv(agentRoleEnv, "")
 	_, runtime := loadCyberScan(t, engines())
 	if registry := runtime.CommandRegistry(); registry == nil || !registry.Has("okf") {
 		t.Fatal("the default profile must compose the OKF extension")
 	}
 
-	t.Setenv(excludeToolsEnv, "benchmark")
+	t.Setenv(agentRoleEnv, agentRoleEmbedded)
 	_, runtime = loadCyberScan(t, engines())
 	if registry := runtime.CommandRegistry(); registry != nil && registry.Has("okf") {
-		t.Fatal("CYBER_EXCLUDE_TOOLS=benchmark still registered the okf command")
+		t.Fatal("CYBER_AGENT_ROLE=embedded still registered the okf command")
 	}
 	taskConfig, err := runtime.TaskConfig()
 	if err != nil {
@@ -182,5 +182,12 @@ func TestExcludedBenchmarkRemovesOKFAndBenchmarkContract(t *testing.T) {
 	}
 	if !strings.Contains(result.Prompt, "## Pseudo-Commands") {
 		t.Fatal("main system prompt lost the pseudo-command section")
+	}
+}
+
+func TestUnknownAgentRoleIsRejected(t *testing.T) {
+	t.Setenv(agentRoleEnv, "embed")
+	if _, err := buildCyberScanProfile(minimalConfig(&agentsession.Config{})); err == nil || !strings.Contains(err.Error(), agentRoleEnv) {
+		t.Fatalf("buildCyberScanProfile error = %v, want an explicit %s rejection", err, agentRoleEnv)
 	}
 }

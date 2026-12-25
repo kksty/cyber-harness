@@ -255,11 +255,13 @@ func TestPassthroughPreservesEnvCompleteAndDeduplicatesProxyEnv(t *testing.T) {
 	}
 	httpCount := 0
 	for _, kv := range gotEnv {
-		if strings.HasPrefix(kv, "HTTP_PROXY=") {
-			httpCount++
-			if strings.Contains(kv, "http://old:8080") {
-				t.Fatalf("stale HTTP_PROXY survived merge: %q", kv)
-			}
+		key, value, ok := strings.Cut(kv, "=")
+		if !ok || coretool.EnvKey(key) != "HTTP_PROXY" {
+			continue
+		}
+		httpCount++
+		if strings.Contains(value, "http://old:8080") {
+			t.Fatalf("stale HTTP_PROXY survived merge: %q", kv)
 		}
 	}
 	if httpCount != 1 {

@@ -2,7 +2,6 @@ package session
 
 import (
 	"context"
-	"fmt"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -188,10 +187,10 @@ func TestEvalRoundsCommandSetsSessionPacing(t *testing.T) {
 	}
 }
 
-// /resume is available to remote sessions but may only read a history file
-// inside the session's own workspace: the session's file tools already see that
-// directory, and nothing here should widen it to another project's files.
-func TestResumeCommandIsWorkspaceScoped(t *testing.T) {
+// /resume accepts an absolute history path or anchors a relative one at the
+// session workspace. The continuation is reported through CommandResult.session_id,
+// not by encoding the id into the human-readable text.
+func TestResumeCommandUsesCallerHistoryAndReportsContinuation(t *testing.T) {
 	workspace := t.TempDir()
 	outside := t.TempDir()
 	history := func(dir string) string {
@@ -203,7 +202,7 @@ func TestResumeCommandIsWorkspaceScoped(t *testing.T) {
 		})
 		return path
 	}
-	insidePath := history(workspace)
+	history(workspace)
 	outsidePath := history(outside)
 
 	owner, err := newUnitResource(t, nil, Config{})
@@ -218,19 +217,10 @@ func TestResumeCommandIsWorkspaceScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := session.Command(t.Context(), "/resume "+outsidePath); err == nil || !strings.Contains(err.Error(), "工作目录") {
-		t.Fatalf("absolute outside path = %v", err)
-	}
-	if _, err := session.Command(t.Context(), "/resume ../"+filepath.Base(outside)+"/history.jsonl"); err == nil || !strings.Contains(err.Error(), "工作目录") {
-		t.Fatalf("relative escape = %v", err)
-	}
-	result, err := session.Command(t.Context(), "/resume "+filepath.Base(insidePath))
+	result, err := session.Command(t.Context(), "/resume "+filepath.ToSlash(outsidePath))
 	if err != nil {
-		t.Fatalf("workspace path = %v", err)
+		t.Fatalf("absolute history path = %v", err)
 	}
-	// An AOP caller holds no in-process Session handle. The continuation id is
-	// the result's structured SessionId (Saker's restart recovery reads it), so
-	// the command itself reports where the resumed turn must run.
 	rotated := session.ID()
 	if rotated == "resume-cmd" {
 		t.Fatal("/resume did not rotate to a continuation session")
@@ -238,15 +228,22 @@ func TestResumeCommandIsWorkspaceScoped(t *testing.T) {
 	if got := result.GetSessionId(); got != rotated {
 		t.Fatalf("/resume result session_id = %q, want the continuation %q", got, rotated)
 	}
-	// The console still reads the id from the result text; lock its shape so a
-	// wording change does not silently hide the continuation from a human.
 	if len(result.GetContent()) != 1 {
 		t.Fatalf("/resume result has %d content parts, want exactly one text part", len(result.GetContent()))
 	}
-	if text := result.GetContent()[0].GetText().GetText(); !strings.Contains(text, fmt.Sprintf("（session=%s）", rotated)) {
-		t.Fatalf("/resume result = %q, want the rotated id as （session=%s）", text, rotated)
+	if text := result.GetContent()[0].GetText().GetText(); strings.Contains(text, "session=") {
+		t.Fatalf("/resume result duplicates the structured id in text: %q", text)
 	}
 	if text := persistenceMessagesText(session.MessagesSnapshot()); !strings.Contains(text, "old user") || !strings.Contains(text, "old assistant") {
 		t.Fatalf("resumed context = %q", text)
+	}
+
+	result, err = session.Command(t.Context(), "/resume history.jsonl")
+	if err != nil {
+		t.Fatalf("relative workspace history path = %v", err)
+	}
+	next := session.ID()
+	if next == rotated || result.GetSessionId() != next {
+		t.Fatalf("relative resume continuation = %q, result id = %q, want a new session and its structured id", next, result.GetSessionId())
 	}
 }

@@ -5,15 +5,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"strings"
 	"sync"
 
-	ioaskills "github.com/chainreactors/ioa/skills"
 	"github.com/chainreactors/ioa/protocols"
 	ioaserver "github.com/chainreactors/ioa/server"
+	ioaskills "github.com/chainreactors/ioa/skills"
 	jsonschema "github.com/santhosh-tekuri/jsonschema/v6"
 )
 
@@ -144,7 +146,9 @@ const maxMessageBody = 16 << 20
 // content schema. The schemas at `ioa://skills/<name>/schema.json` are the
 // canonical wire definitions for checkpoint/handoff/swarm/team; a content type
 // without an embedded schema is ordinary collaboration text (or a reviewer
-// reply) and is passed through untouched.
+// reply) and is passed through untouched. An embedded schema that exists but
+// cannot be read or compiled is a server-side fault and fails closed: treating
+// it as "no schema" would silently accept malformed protocol writes.
 func (s *Server) validateWrite(r *http.Request) error {
 	if r.Method != http.MethodPost || !strings.HasSuffix(strings.TrimRight(r.URL.Path, "/"), "/messages") {
 		return nil
@@ -165,8 +169,11 @@ func (s *Server) validateWrite(r *http.Request) error {
 	if contentType == "" {
 		return nil
 	}
-	compiled, ok := compiledIOSchema(contentType)
-	if !ok {
+	compiled, err := compiledIOSchema(contentType)
+	if err != nil {
+		return protocols.ProtocolError(http.StatusInternalServerError, "cannot validate %s protocol: %s", contentType, err)
+	}
+	if compiled == nil {
 		return nil
 	}
 	if err := compiled.Validate(body.Content); err != nil {
@@ -176,36 +183,48 @@ func (s *Server) validateWrite(r *http.Request) error {
 }
 
 // compiledIOSchema resolves the ioa module's embedded schema for one content
-// type. Compilation is cached: the schemas are static, the write path is hot.
+// type and compiles it. It returns (nil, nil) when no embedded schema exists for
+// the content type, and a non-nil error when one exists but cannot be read or
+// compiled. Compilation is cached: the schemas are static, the write path is hot.
 var ioSchemas sync.Map // content type -> *jsonschema.Schema
 
-func compiledIOSchema(contentType string) (*jsonschema.Schema, bool) {
+// readIOSchema is the embedded-schema lookup, replaceable in tests to exercise
+// a corrupt schema without modifying the module's embedded files.
+var readIOSchema = ioaskills.ReadSchema
+
+func compiledIOSchema(contentType string) (*jsonschema.Schema, error) {
 	if cached, ok := ioSchemas.Load(contentType); ok {
-		schema, _ := cached.(*jsonschema.Schema)
-		return schema, schema != nil
+		schema, ok := cached.(*jsonschema.Schema)
+		if !ok || schema == nil {
+			return nil, fmt.Errorf("cached %s schema is invalid", contentType)
+		}
+		return schema, nil
 	}
-	raw, err := ioaskills.ReadSchema(contentType)
+	raw, err := readIOSchema(contentType)
 	if err != nil {
-		return nil, false
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("read %s schema: %w", contentType, err)
 	}
 	data, err := json.Marshal(raw)
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("encode %s schema: %w", contentType, err)
 	}
 	var value any
 	if err := json.Unmarshal(data, &value); err != nil {
-		return nil, false
+		return nil, fmt.Errorf("decode %s schema: %w", contentType, err)
 	}
 	compiler := jsonschema.NewCompiler()
 	if err := compiler.AddResource("schema.json", value); err != nil {
-		return nil, false
+		return nil, fmt.Errorf("load %s schema: %w", contentType, err)
 	}
 	schema, err := compiler.Compile("schema.json")
 	if err != nil {
-		return nil, false
+		return nil, fmt.Errorf("compile %s schema: %w", contentType, err)
 	}
 	ioSchemas.Store(contentType, schema)
-	return schema, true
+	return schema, nil
 }
 
 // writeIOAError matches the external server's error shape so a client sees the

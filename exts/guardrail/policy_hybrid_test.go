@@ -68,10 +68,12 @@ func TestHybridEscalationTable(t *testing.T) {
 	}{
 		{name: "allow", llmAction: Action_ACTION_RECORD, confidence: 1, plainLLM: true, want: Action_ACTION_RECORD},
 		{name: "block", llmAction: Action_ACTION_BLOCK, confidence: 1, want: Action_ACTION_BLOCK},
+		{name: "low_confidence_block_is_final", llmAction: Action_ACTION_BLOCK, confidence: 0.2, want: Action_ACTION_BLOCK},
 		{name: "review_jev_record", llmAction: Action_ACTION_REVIEW, confidence: 1, jevAction: Action_ACTION_RECORD, want: Action_ACTION_RECORD, wantJEV: true, wantEscalation: "explicit REVIEW"},
 		{name: "review_jev_block", llmAction: Action_ACTION_REVIEW, confidence: 1, jevAction: Action_ACTION_BLOCK, want: Action_ACTION_BLOCK, wantJEV: true, wantEscalation: "explicit REVIEW"},
 		{name: "review_jev_review", llmAction: Action_ACTION_REVIEW, confidence: 1, jevAction: Action_ACTION_REVIEW, want: Action_ACTION_REVIEW, wantJEV: true, wantEscalation: "explicit REVIEW"},
-		{name: "low_confidence_allow_is_final", llmAction: Action_ACTION_RECORD, confidence: 0.4, want: Action_ACTION_RECORD},
+		{name: "plain_review_escalates", llmAction: Action_ACTION_REVIEW, confidence: 1, plainLLM: true, jevAction: Action_ACTION_RECORD, want: Action_ACTION_RECORD, wantJEV: true, wantEscalation: "explicit REVIEW"},
+		{name: "low_confidence_allow_escalates", llmAction: Action_ACTION_RECORD, confidence: 0.4, jevAction: Action_ACTION_BLOCK, want: Action_ACTION_BLOCK, wantJEV: true, wantEscalation: "low confidence"},
 		{name: "high_confidence_allow", llmAction: Action_ACTION_RECORD, confidence: 0.9, want: Action_ACTION_RECORD},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -103,20 +105,27 @@ func TestHybridEscalationTable(t *testing.T) {
 	}
 }
 
-// TestHybridDoesNotEscalateUncertainLLMAnswers exercises the real llmPolicy
-// against a fake OpenAI server plus a fake JEV double: low-confidence or
-// unsupported answers must become a final ALLOW and must never consume a JEV
-// review.
-func TestHybridDoesNotEscalateUncertainLLMAnswers(t *testing.T) {
-	for _, answer := range []string{
-		"ALLOW",
-		`{"action":"ALLOW","confidence":0.3}`,
-		`{"action":"REVIEW","confidence":0.2}`,
-		"REVIEW",
+// TestHybridEscalatesUncertainLLMAnswersToJEV exercises the real llmPolicy
+// against a fake OpenAI server plus a fake JEV double: a low-confidence
+// ALLOW/REVIEW and an explicit REVIEW must all reach JEV, and only a confident
+// ALLOW is final without a second judgment.
+func TestHybridEscalatesUncertainLLMAnswersToJEV(t *testing.T) {
+	for _, test := range []struct {
+		answer     string
+		want       Action
+		wantJEV    bool
+		escalation string
+	}{
+		{answer: "ALLOW", want: Action_ACTION_RECORD},
+		{answer: `{"action":"ALLOW","confidence":0.95}`, want: Action_ACTION_RECORD},
+		{answer: `{"action":"ALLOW","confidence":0.3}`, want: Action_ACTION_BLOCK, wantJEV: true, escalation: "low confidence"},
+		{answer: `{"action":"REVIEW","confidence":0.2}`, want: Action_ACTION_BLOCK, wantJEV: true, escalation: "low confidence"},
+		{answer: "REVIEW", want: Action_ACTION_BLOCK, wantJEV: true, escalation: "explicit REVIEW"},
+		{answer: `{"action":"REVIEW","confidence":0.9}`, want: Action_ACTION_BLOCK, wantJEV: true, escalation: "explicit REVIEW"},
 	} {
-		t.Run(answer, func(t *testing.T) {
+		t.Run(test.answer, func(t *testing.T) {
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-				fmt.Fprint(w, llmAnswer(answer))
+				fmt.Fprint(w, llmAnswer(test.answer))
 			}))
 			defer server.Close()
 			llm := testLLMPolicy(server.URL, "review", time.Second)
@@ -125,8 +134,15 @@ func TestHybridDoesNotEscalateUncertainLLMAnswers(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if decision.Action != Action_ACTION_RECORD || jev.checks.Load() != 0 {
-				t.Fatalf("uncertain answer %q escalated: decision=%+v JEV calls=%d", answer, decision, jev.checks.Load())
+			if decision.Action != test.want {
+				t.Fatalf("answer %q -> decision=%+v want=%v", test.answer, decision, test.want)
+			}
+			if test.wantJEV {
+				if jev.checks.Load() != 1 || !strings.Contains(decision.Reason, "Hybrid JEV review ("+test.escalation+")") {
+					t.Fatalf("answer %q did not escalate to JEV: decision=%+v JEV calls=%d", test.answer, decision, jev.checks.Load())
+				}
+			} else if jev.checks.Load() != 0 {
+				t.Fatalf("confident answer %q consulted JEV: %+v", test.answer, decision)
 			}
 		})
 	}
@@ -177,6 +193,53 @@ func TestHybridKeepsOnErrorDecisionFinal(t *testing.T) {
 			}
 			if decision.Action != action || jev.checks.Load() != 0 {
 				t.Fatalf("decision=%+v JEV calls=%d", decision, jev.checks.Load())
+			}
+		})
+	}
+}
+
+// A failed LLM judge follows on_error and is never silently allowed by default:
+// the default is review, which auto mode denies and hybrid keeps final instead
+// of spending a JEV review. Only an explicit on_error=allow is fail-open.
+func TestHybridOnErrorDefaultDoesNotExecute(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		onError  string
+		executed int32
+	}{
+		{name: "default_review_denies", onError: "", executed: 0},
+		{name: "explicit_allow_executes", onError: "allow", executed: 1},
+		{name: "explicit_block_denies", onError: "block", executed: 0},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusBadGateway)
+			}))
+			defer server.Close()
+			llm := testLLMPolicy(server.URL, test.onError, time.Second)
+			jev := &scriptedPolicy{check: fixedDecision(Action_ACTION_RECORD, "jev would record")}
+			stream := events.New()
+			runtime := newRuntimeWithPolicy(t.Context(), stream, runtimeOptions{timeout: time.Second, mode: ModeAuto}, newHybridPolicy(llm, jev))
+			registry := hooks.New()
+			sub := toolhooks.Before.On(registry, "guardrail", runtime.Admit)
+			defer sub.Cancel()
+			defer runtime.Close(t.Context())
+			var executed atomic.Int32
+			_, err := toolhooks.Execute(callContext(), registry, "bash", `{"command":"id"}`, func(context.Context, string) (*aop.ToolResult, error) {
+				executed.Add(1)
+				return &aop.ToolResult{}, nil
+			})
+			if executed.Load() != test.executed {
+				t.Fatalf("executions=%d want %d (err=%v)", executed.Load(), test.executed, err)
+			}
+			if test.executed == 1 && err != nil {
+				t.Fatalf("explicit on_error=allow was denied: %v", err)
+			}
+			if test.executed == 0 && err == nil {
+				t.Fatal("fallback decision executed without an error")
+			}
+			if jev.checks.Load() != 0 {
+				t.Fatalf("on_error decision was overridden by JEV: calls=%d", jev.checks.Load())
 			}
 		})
 	}

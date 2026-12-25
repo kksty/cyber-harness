@@ -65,11 +65,13 @@ func extensions(config appConfig, loop agent.Loop, workDir string, proxy *proxye
 	extensions = append(extensions, gateway.New(config.Gateway, bindings...), relay)
 	// The loop installation publishes agent.Loop, so it precedes every
 	// extension that runs against one.
-	// CYBER_EXCLUDE_TOOLS=benchmark removes the OKF reporting extension: an
-	// embedded host that owns the ledger reports findings through its own
-	// interface, so the okf.markdown prompt section, the okf command and the
-	// reference bundle stay out of its prompt surface.
-	if !toolExcluded("benchmark") {
+	embeddedRole, err := embeddedAgentRole()
+	if err != nil {
+		return nil, err
+	}
+	// An embedded host owns the ledger and reports findings through its own
+	// interface, so the benchmark-only OKF extension stays out of its surface.
+	if !embeddedRole {
 		extensions = append(extensions, okfext.New(prompt.MainSystem, scan.ScannerSystemTarget))
 	}
 	extensions = append(extensions, loopext.New(loop))
@@ -85,9 +87,9 @@ func extensions(config appConfig, loop agent.Loop, workDir string, proxy *proxye
 
 	if !config.SkipEngines {
 		config.Scanner.Crawler = katana.Crawl
-		// CYBER_EXCLUDE_TOOLS=benchmark builds the scanner extension without
-		// the benchmark role contract; the tool surface is identical.
-		if toolExcluded("benchmark") {
+		// An embedded host supplies the role contract; the scanner extension
+		// keeps the same tool surface but drops the benchmark prompt and skill.
+		if embeddedRole {
 			extensions = append(extensions, scannerext.NewTools(config.Scanner, workDir))
 		} else {
 			extensions = append(extensions, scannerext.New(config.Scanner, workDir))

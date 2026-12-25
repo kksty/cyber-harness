@@ -59,8 +59,12 @@ func resolveRelativeFlags(args []string, fileFlags, valueFlags map[string]bool, 
 
 // ResolvePath resolves a single path relative to workDir.
 // Returns value unchanged if workDir is empty, value is empty, absolute,
-// a URL, a stream/stdin path, or starts with "-".
+// a URL, a stream/stdin path, or starts with "-". The POSIX null device and,
+// on Windows, NUL resolve to the host null device.
 func ResolvePath(value, workDir string) string {
+	if mapped, ok := nullDevicePath(value); ok {
+		return mapped
+	}
 	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || classifyLexicalStreamPath(value, true) != streamPathRegular || strings.Contains(value, "://") {
 		return value
 	}
@@ -70,8 +74,12 @@ func ResolvePath(value, workDir string) string {
 // ResolveExistingPath resolves value relative to workDir only when the
 // resulting path exists on disk as a non-directory file; otherwise value is
 // returned unchanged so literal values (URLs, built-in presets, headers,
-// base64 payloads) are preserved.
+// base64 payloads) are preserved. The POSIX null device and, on Windows, NUL
+// resolve to the host null device.
 func ResolveExistingPath(value, workDir string) string {
+	if mapped, ok := nullDevicePath(value); ok {
+		return mapped
+	}
 	if workDir == "" || value == "" || filepath.IsAbs(value) || strings.HasPrefix(value, "-") || classifyLexicalStreamPath(value, true) != streamPathRegular || strings.Contains(value, "://") {
 		return value
 	}

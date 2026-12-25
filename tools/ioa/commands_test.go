@@ -871,9 +871,11 @@ func TestDirectSendPolicyKeepsIOATransportAvailable(t *testing.T) {
 	if err := send.Execute(ctx, args); err == nil || !strings.Contains(err.Error(), "direct IOA sending is disabled") {
 		t.Fatalf("expected per-turn send restriction, got %v", err)
 	}
+	// A process-wide environment variable is not the host's per-turn ToolEnv:
+	// it must not silently disable direct sending for an unrelated session.
 	t.Setenv(disableSendEnv, "1")
-	if err := send.Execute(t.Context(), args); err == nil || !strings.Contains(err.Error(), "direct IOA sending is disabled") {
-		t.Fatalf("expected host send restriction, got %v", err)
+	if err := send.Execute(t.Context(), args); err != nil {
+		t.Fatalf("process environment overrode the per-turn send policy: %v", err)
 	}
 
 	client, space := resource.Service.Client(), resource.Service.ReceiveSpace()
@@ -885,8 +887,8 @@ func TestDirectSendPolicyKeepsIOATransportAvailable(t *testing.T) {
 		t.Fatalf("read through the restricted command: %v", err)
 	}
 	rows, err := client.Read(ctx, space, protocols.ReadOptions{All: true})
-	if err != nil || len(rows) != 1 || rows[0].Content["text"] != "from transport" {
-		t.Fatalf("only the host message should be recorded: %v %v", rows, err)
+	if err != nil || len(rows) != 2 || rows[0].Content["text"] != "hello" || rows[1].Content["text"] != "from transport" {
+		t.Fatalf("unexpected recorded messages: %v %v", rows, err)
 	}
 }
 

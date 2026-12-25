@@ -107,10 +107,14 @@ message LLMProbeRequest {
 message LLMProbeResult {
   bool ok = 1;
   string provider = 2;
+  // The model the caller requested. It stays present even when the endpoint
+  // reports no served identity.
   string model = 3;
   int64 latency_ms = 4;
   string reply = 5;
   string error = 6;
+  // The model identity reported by the endpoint response, when any.
+  string served_model = 7;
 }
 
 message ListModelsResult {

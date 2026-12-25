@@ -25,6 +25,7 @@ import (
 	"github.com/chainreactors/neutron/templates"
 	sdkneutron "github.com/chainreactors/sdk/neutron"
 	"github.com/chainreactors/sdk/pkg/association"
+	"github.com/chainreactors/sdk/pkg/provider"
 	sdktypes "github.com/chainreactors/sdk/pkg/types"
 	goflags "github.com/jessevdk/go-flags"
 	"gopkg.in/yaml.v3"
@@ -62,7 +63,7 @@ type neutronFlags struct {
 	MatchOnly         bool     `long:"match-only" description:"Only print matched templates"`
 	AllResults        bool     `long:"all" description:"Print both matched and unmatched templates"`
 	TemplateList      bool     `long:"template-list" description:"List selected templates and exit"`
-	RestrictTemplates bool     `long:"restrict-templates" description:"Use only templates from --templates instead of merging with embedded templates"`
+	RestrictTemplates bool     `long:"restrict-templates" description:"Run only the templates named by --templates (already implied when --templates is given); alone, with no --templates, it selects nothing"`
 	Debug             bool     `long:"debug" description:"Enable debug logging"`
 }
 
@@ -114,7 +115,8 @@ func (c *Command) Usage() string {
 func (c *Command) QuickReference() string {
 	return `### neutron — POC/vulnerability scanner (nuclei-style)
   -i, -u <target>  Target URL/host (repeatable, -l for list file)
-  -t <path>        Extra template file or directory
+  -t <path>        Template file or directory; given ones replace the built-in set,
+                   omitted means the built-in set only
   --finger <name>  Only run templates matching these fingerprints
   --tags <tags>    Filter templates by tag;  -s <sev>  Filter by severity
   --id <ids>       Run specific template IDs;  --template-list  List and exit
@@ -413,9 +415,18 @@ func runNeutron(
 		return nil, fmt.Errorf("neutron: --rate-limit cannot be negative")
 	}
 
-	loadedTemplates, err := loadNeutronTemplatePaths(ctx, flags.Templates, stdin, proxyURL)
+	loadedTemplates, coverage, err := loadNeutronTemplatePaths(ctx, flags.Templates, stdin, proxyURL)
 	if err != nil {
 		return nil, err
+	}
+	if logger != nil {
+		if coverage.Dropped() > 0 {
+			logger.Warnf("neutron action=template-coverage paths=%d parsed=%d compiled=%d dropped=%d reason=\"unsupported protocol or invalid template body dropped at compile time; one bad YAML fails the whole -t load\"",
+				coverage.Paths, coverage.Parsed, coverage.Compiled, coverage.Dropped())
+		} else if coverage.Parsed > 0 {
+			logger.Infof("neutron action=template-coverage paths=%d parsed=%d compiled=%d",
+				coverage.Paths, coverage.Parsed, coverage.Compiled)
+		}
 	}
 
 	opts := options{
@@ -461,6 +472,7 @@ func runNeutron(
 		if result != "" {
 			fmt.Fprint(stdout, result)
 		}
+		emitCoverage(stderr, coverage)
 		return nil, wErr
 	}
 
@@ -545,6 +557,7 @@ func runNeutron(
 		}
 	}
 	_, wErr := writeOrReturnNeutron(ctx, flags.OutputFile, sb.String(), stdout, stderr)
+	emitCoverage(stderr, coverage)
 	return results, wErr
 }
 
@@ -667,16 +680,43 @@ func readNeutronTargets(ctx context.Context, inputs []string, input, listFile st
 	return append(out, lines...), nil
 }
 
-func loadNeutronTemplatePaths(ctx context.Context, paths []string, stdin io.Reader, proxyURL string) ([]*templates.Template, error) {
+// templateCoverage counts what -t handed in versus what the engine can run.
+// A parsed template may still be dropped at compile time.
+type templateCoverage struct {
+	Paths    int
+	Parsed   int
+	Compiled int
+}
+
+func (c templateCoverage) Dropped() int {
+	if c.Parsed <= c.Compiled {
+		return 0
+	}
+	return c.Parsed - c.Compiled
+}
+
+// emitCoverage puts the compile-time drop count into the tool result itself.
+// It goes to stderr on purpose: stdout may be JSON lines (-j) or redirected
+// output (-o), and a notice line there would break the records the caller parses.
+func emitCoverage(stderr io.Writer, coverage templateCoverage) {
+	if stderr == nil || coverage.Dropped() == 0 {
+		return
+	}
+	fmt.Fprintf(stderr, "[neutron] template coverage: parsed=%d compiled=%d dropped=%d — unsupported protocol or invalid template body dropped at compile time; the -t set and the templates this run could use differ.\n",
+		coverage.Parsed, coverage.Compiled, coverage.Dropped())
+}
+
+func loadNeutronTemplatePaths(ctx context.Context, paths []string, stdin io.Reader, proxyURL string) ([]*templates.Template, templateCoverage, error) {
 	if len(paths) == 0 {
-		return nil, nil
+		return nil, templateCoverage{}, nil
 	}
 	cfg := sdkneutron.NewConfig().WithProxy(proxyURL)
 	engine, err := sdkneutron.NewEngine(cfg.WithTemplates([]*templates.Template{minimalCompilableTemplate()}))
 	if err != nil {
-		return nil, fmt.Errorf("neutron: initialize template loader: %w", err)
+		return nil, templateCoverage{}, fmt.Errorf("neutron: initialize template loader: %w", err)
 	}
 	defer engine.Close()
+	var coverage templateCoverage
 	for _, path := range paths {
 		path = strings.TrimSpace(path)
 		if path == "" {
@@ -687,15 +727,23 @@ func loadNeutronTemplatePaths(ctx context.Context, paths []string, stdin io.Read
 			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, path, stdin)
 			if matErr != nil {
 				if ctx != nil && ctx.Err() != nil {
-					return nil, ctx.Err()
+					return nil, templateCoverage{}, ctx.Err()
 				}
-				return nil, fmt.Errorf("neutron: load templates %s: %w", path, matErr)
+				return nil, templateCoverage{}, fmt.Errorf("neutron: load templates %s: %w", path, matErr)
 			}
 			defer os.Remove(tmpPath)
 			loadPath = tmpPath
 		}
-		if err := engine.AddPocsFile(loadPath); err != nil {
-			return nil, fmt.Errorf("neutron: load templates %s: %w", path, err)
+		// Parse first so the parsed count is observable: AddPocsFile hides it,
+		// and without the input number a compile-time drop cannot be reported.
+		pocs, err := provider.NewFileProvider("", loadPath).POCs(ctx)
+		if err != nil {
+			return nil, templateCoverage{}, fmt.Errorf("neutron: load templates %s: %w", path, err)
+		}
+		coverage.Paths++
+		coverage.Parsed += len(pocs)
+		if err := engine.AddPocs(pocs); err != nil {
+			return nil, templateCoverage{}, fmt.Errorf("neutron: compile templates %s: %w", path, err)
 		}
 	}
 
@@ -706,7 +754,8 @@ func loadNeutronTemplatePaths(ctx context.Context, paths []string, stdin io.Read
 		}
 		loaded = append(loaded, tmpl)
 	}
-	return nonNilSortedTemplates(loaded), nil
+	coverage.Compiled = len(loaded)
+	return nonNilSortedTemplates(loaded), coverage, nil
 }
 
 const minimalTemplateID = "__cyber_neutron_loader__"

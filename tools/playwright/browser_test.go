@@ -269,47 +269,50 @@ func TestPlaywrightExecutionDirAndFDAllowlist(t *testing.T) {
 		t.Fatalf("record --save - unexpectedly created literal '-' file")
 	}
 
-	if runtime.GOOS == "windows" {
-		return
-	}
-
-	r, w, err := os.Pipe()
-	if err != nil {
-		t.Fatalf("os.Pipe: %v", err)
-	}
-	defer r.Close()
-	defer w.Close()
-
-	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
-	fdLink := filepath.Join(execDir, "fd-link")
-	if err := os.Symlink(fdPath, fdLink); err != nil {
-		t.Fatalf("os.Symlink: %v", err)
-	}
-
 	guarded := toolargs.WithHostBridge(context.Background())
 
-	// Unforwarded FDs and symlinks to them must be rejected across all file paths.
-	cases := [][]string{
-		{"screenshot", "https://example.com", "--output", fdPath},
-		{"screenshot", "https://example.com", "--output", "fd-link"},
-		{"screenshot", "s1", "--output", "fd-link"},
-		{"pdf", "https://example.com", "--output", "fd-link"},
-		{"open", "https://example.com", "--load-storage", "fd-link"},
-		{"open", "https://example.com", "--save-storage", "fd-link"},
-		{"open", "https://example.com", "--save-har", "fd-link"},
-		{"record", "s1", "--save", "fd-link"},
-		{"template", "fd-link", "https://example.com"},
-		{"set-input-files", "s1", "input[type=file]", "fd-link"},
-	}
-	for _, argv := range cases {
-		_, runErr := cmd.Run(guarded, &coretool.Execution{
-			Args:   argv,
-			Dir:    execDir,
-			Stdout: io.Discard,
-			Stderr: io.Discard,
-		})
-		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
-			t.Fatalf("playwright %v err = %v, want unforwarded FD rejection", argv, runErr)
+	// FD paths are POSIX-only: there is no /dev/fd symlink target on Windows.
+	// The output-conflict, close-failure, and concurrent-close checks below run
+	// on every platform.
+	if runtime.GOOS != "windows" {
+		r, w, err := os.Pipe()
+		if err != nil {
+			t.Fatalf("os.Pipe: %v", err)
+		}
+		defer r.Close()
+		defer w.Close()
+
+		fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+		fdLink := filepath.Join(execDir, "fd-link")
+		if err := os.Symlink(fdPath, fdLink); err != nil {
+			t.Fatalf("os.Symlink: %v", err)
+		}
+
+		// Unforwarded FDs and symlinks to them must be rejected across all file paths.
+		cases := [][]string{
+			{"screenshot", "https://example.com", "--output", fdPath},
+			{"screenshot", "https://example.com", "--output", "fd-link"},
+			{"screenshot", "s1", "--output", "fd-link"},
+			{"pdf", "https://example.com", "--output", "fd-link"},
+			{"open", "https://example.com", "--load-storage", "fd-link"},
+			{"open", "https://example.com", "--save-storage", "fd-link"},
+			{"open", "https://example.com", "--save-har", "fd-link"},
+			{"close", "s1", "--save-storage", "fd-link"},
+			{"close", "s1", "--save-har", "fd-link"},
+			{"record", "s1", "--save", "fd-link"},
+			{"template", "fd-link", "https://example.com"},
+			{"set-input-files", "s1", "input[type=file]", "fd-link"},
+		}
+		for _, argv := range cases {
+			_, runErr := cmd.Run(guarded, &coretool.Execution{
+				Args:   argv,
+				Dir:    execDir,
+				Stdout: io.Discard,
+				Stderr: io.Discard,
+			})
+			if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+				t.Fatalf("playwright %v err = %v, want unforwarded FD rejection", argv, runErr)
+			}
 		}
 	}
 
@@ -321,6 +324,27 @@ func TestPlaywrightExecutionDirAndFDAllowlist(t *testing.T) {
 		Stderr: io.Discard,
 	}); err == nil || !strings.Contains(err.Error(), "stdout") {
 		t.Fatalf("open dual stdout err = %v, want stdout conflict", err)
+	}
+	cmd.sessionsMu.Lock()
+	cmd.sessions["s_dual"] = &Session{Name: "s_dual", networkRecorder: &networkRecorder{}}
+	cmd.sessionsMu.Unlock()
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"close", "s_dual", "--save-storage", "-", "--save-har", "-"},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil || !strings.Contains(err.Error(), "stdout") {
+		t.Fatalf("close dual stdout err = %v, want stdout conflict", err)
+	}
+	// A rejected close must keep the session and release its closing flag so a
+	// retry can still close it.
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"close", "s_dual", "--save-har", filepath.Join(execDir, "dual-ok.har")},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("retry close after stdout conflict failed: %v", err)
 	}
 	// Close write failure preserves the session instead of dropping it.
 	badDir := filepath.Join(execDir, "not-a-dir")

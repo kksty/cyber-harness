@@ -25,6 +25,7 @@ import (
 )
 
 func TestMain(m *testing.M) {
+	ensurePOSIXOnPath()
 	HandleShim(testLocalRunners())
 	os.Exit(m.Run())
 }

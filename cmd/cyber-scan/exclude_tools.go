@@ -18,24 +18,14 @@ import (
 // has not asked for this gets a different tool surface.
 //
 // Recognized names: "subagent" (the native delegation tool), "ioa" (the IOA
-// collaboration surface: client commands, prompt section and console bindings),
-// "sakerread" (the Saker read-only tools: saker_board, saker_wake,
-// saker_focus, saker_facts, saker_changes, saker_readiness, saker_playbooks) and "benchmark"
-// (the benchmark role contract). "ioa" never removes an IOA server: hosts that
-// run one (the Web host) keep their message transport. "sakerread" only omits
-// the model-facing tools; it does not change the CLI or the ledger, so a
-// control run can exclude them while the shell path stays available.
-// "benchmark" removes the benchmark role contract from the scan node: the
-// scanner extension is built by NewTools, which registers the tool prompt
-// contribution and the tools-only cyber skill instead of the benchmark
-// identity, Authorization Context and Key Principles sections plus the
-// assessment skill sections, and the OKF reporting extension (okf.markdown
-// prompt section, okf command, reference bundle) is not appended. Pseudo-
-// commands, scanners and commands, scanner subagent definitions, virtual file
-// mounts, IOA and every other extension stay installed: an embedded host that
-// owns the ledger supplies its own role contract and finding path, so the
-// benchmark-specific role assumptions and reporting interface would conflict
-// with it.
+// collaboration surface: client commands, prompt section and console bindings)
+// and "sakerread" (the Saker read-only tools: saker_board, saker_wake,
+// saker_focus, saker_facts, saker_changes, saker_readiness, saker_playbooks).
+// "ioa" never removes an IOA server: hosts that run one (the Web host) keep
+// their message transport. "sakerread" only omits the model-facing tools; it
+// does not change the CLI or the ledger, so a control run can exclude them
+// while the shell path stays available. The role contract is selected by
+// CYBER_AGENT_ROLE, not by this tool-name list.
 const excludeToolsEnv = "CYBER_EXCLUDE_TOOLS"
 
 // excludedTools parses CYBER_EXCLUDE_TOOLS into a lower-cased set. It reads the

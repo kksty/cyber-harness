@@ -58,6 +58,10 @@ func TestAgentDependencyClosureExcludesFullApplicationFeatures(t *testing.T) {
 }
 
 func TestAgentOneShotRunsAgainstOpenAICompatibleGateway(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
 	called := make(chan string, 4)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/chat/completions" {

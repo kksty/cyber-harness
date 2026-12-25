@@ -57,6 +57,17 @@ func TestRunIOAServePersistsToTheDataDirectory(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
+	for {
+		conn, dialErr := net.DialTimeout("tcp", addr, 200*time.Millisecond)
+		if dialErr == nil {
+			_ = conn.Close()
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("serve did not listen on %s: %v", addr, dialErr)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
 
 	cancel()
 	select {

@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
@@ -68,6 +69,20 @@ func cleanDevicePath(value string) string {
 		cleaned = path.Clean(strings.TrimPrefix(after, "root"))
 	}
 	return cleaned
+}
+
+// nullDevicePath maps the POSIX null device to the host's null device. On
+// Windows /dev/null is not an absolute path and would otherwise resolve beneath
+// the working directory as dev\null.
+func nullDevicePath(value string) (string, bool) {
+	cleaned := cleanDevicePath(value)
+	if cleaned == "/dev/null" {
+		return os.DevNull, true
+	}
+	if runtime.GOOS == "windows" && strings.EqualFold(cleaned, os.DevNull) {
+		return os.DevNull, true
+	}
+	return value, false
 }
 
 func stripProcSelfPrefix(cleaned string) (string, bool) {
@@ -167,6 +182,9 @@ func classifyLexicalStreamPath(value string, allowBareDash bool) streamPathKind 
 func inspectPath(value string, allowBareDash bool) (streamPathKind, error) {
 	if value == "" {
 		return streamPathRegular, nil
+	}
+	if mapped, ok := nullDevicePath(value); ok {
+		value = mapped
 	}
 	if kind := classifyLexicalStreamPath(value, allowBareDash); kind != streamPathRegular {
 		return kind, nil
@@ -370,6 +388,9 @@ func wrapCancelReader(ctx context.Context, r io.Reader, closer io.Closer) *ctxRe
 // bridge executions reject /dev/fd/N (N >= 3) and FIFOs; regular and shim-local
 // paths open directly via os.Open.
 func OpenInput(ctx context.Context, value string, stdin io.Reader) (io.ReadCloser, error) {
+	if mapped, ok := nullDevicePath(value); ok {
+		value = mapped
+	}
 	kind, err := inspectPath(value, true)
 	if err != nil {
 		return nil, err
@@ -419,6 +440,9 @@ func OpenOutput(ctx context.Context, value string, appendMode bool, stdout, stde
 			return nil, fmt.Errorf("stdout is unavailable for %q output", value)
 		}
 		return nopWriteCloser{w: stdout}, nil
+	}
+	if mapped, ok := nullDevicePath(value); ok {
+		value = mapped
 	}
 	kind, err := inspectPath(value, false)
 	if err != nil {

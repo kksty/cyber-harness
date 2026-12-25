@@ -199,3 +199,23 @@ func TestZombieEmptyAuxiliaryStreamHelpValueBoundaryAndFDGuard(t *testing.T) {
 		}
 	}
 }
+
+func TestRunResolvesFileFlagsAgainstExecutionDir(t *testing.T) {
+	workDir := t.TempDir()
+	execDir := t.TempDir()
+	cmd := New(nil)
+	cmd.SetWorkDir(workDir)
+	if err := os.WriteFile(filepath.Join(execDir, "dict.txt"), []byte("admin\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	var out bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", "127.0.0.1:1", "-s", "ssh", "--no-honeypot", "-p", "pw", "-d", "dict.txt", "-t", "1"},
+		Dir:    execDir,
+		Stdout: &out,
+		Stderr: &out,
+	}); err != nil {
+		t.Fatalf("zombie run with execution.Dir files failed: %v\n%s", err, out.String())
+	}
+}

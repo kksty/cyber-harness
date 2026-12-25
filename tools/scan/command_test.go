@@ -73,6 +73,29 @@ func TestScanRunsWithOnlySprayStage(t *testing.T) {
 	}
 }
 
+func TestScanResolvesListFileAgainstExecutionDir(t *testing.T) {
+	workDir := t.TempDir()
+	execDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(execDir, "scan-execution-dir-targets.txt"), []byte("http://127.0.0.1:1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := New(&engine.Set{Spray: testEngines.Spray})
+	cmd.SetWorkDir(workDir)
+	var stdout bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-l", "scan-execution-dir-targets.txt", "--mode", "quick", "--timeout", "1"},
+		Dir:    execDir,
+		Stdout: &stdout,
+		Stderr: &stdout,
+	}); err != nil {
+		t.Fatalf("scan -l targets in execution.Dir failed: %v\n%s", err, stdout.String())
+	}
+	if !strings.Contains(output.StripANSI(stdout.String()), "[summary] completed") {
+		t.Fatalf("scan -l from execution.Dir did not complete: %q", stdout.String())
+	}
+}
+
 func TestScanProfilesAssembleCapabilities(t *testing.T) {
 	quick, err := profileForMode("quick")
 	if err != nil {

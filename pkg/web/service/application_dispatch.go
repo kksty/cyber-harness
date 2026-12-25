@@ -213,7 +213,17 @@ func (s *Service) serveApplication(connection *aopconn.Connection, registerNames
 		workers.Add(1)
 		go func() {
 			defer workers.Done()
-			result, err := s.ExecuteSessionCommandResult(ctx, request.SessionId, request.Line)
+			taskID, resultCh, err := s.startSessionCommandResult(ctx, request.SessionId, request.Line)
+			if err != nil {
+				fail(envelope.Id, "COMMAND_FAILED", err)
+				return
+			}
+			defer s.finishSessionTask(taskID)
+			// Receipt-first clients keep their historical acknowledgement and
+			// operation id. Result-aware callers ignore the receipt and read the
+			// structured result that follows on the same envelope.
+			_ = send(envelope.Id, "", &types.CommandProtocolMessage{Message: &types.CommandProtocolMessage_Receipt{Receipt: &types.CommandReceipt{OperationId: taskID, SessionId: request.SessionId, State: "running"}}})
+			result, err := s.waitSessionCommandResult(ctx, request.SessionId, taskID, resultCh)
 			if err != nil {
 				fail(envelope.Id, "COMMAND_FAILED", err)
 				return

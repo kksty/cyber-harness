@@ -22,7 +22,8 @@ are separate from Arsenal's host installations. WSL availability, distribution
 names, installed packages and graphical-session support are discovered runtime
 properties, not assumptions implied by the `bash` tool name.
 
-The embedded shell accepts POSIX sh syntax on every host. Native command file
+Commands run in the host's active native shell (Git/MSYS bash when installed,
+otherwise pwsh or cmd; the bash tool description names it). Native command file
 arguments use the current invocation directory, including after a shell `cd`.
 `/dev/null` redirection and built-in curl's `/dev/null` file arguments use the
 host null device. Windows, POSIX-shell and WSL path namespaces differ; a path

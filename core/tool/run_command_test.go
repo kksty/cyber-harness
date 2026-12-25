@@ -111,9 +111,7 @@ func TestPosixDrivePath(t *testing.T) {
 	}
 }
 
-// An MSYS-style absolute path must reach the real program on Windows: the
-// shell is POSIX but the binaries are native (2026-11-20: /c/WINDOWS/system32/
-// curl.exe failed while C:\WINDOWS\system32\curl.exe worked).
+// An MSYS-style absolute path must reach the real program on Windows.
 func TestRunCommandAcceptsPosixDrivePath(t *testing.T) {
 	if runtime.GOOS != "windows" {
 		t.Skip("drive-letter mapping is a Windows path rule")

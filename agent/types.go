@@ -226,3 +226,49 @@ type State struct {
 	ErrorMessage string
 	LastError    error
 }
+
+// MergeTokenUsage accumulates the counters of next into total and returns the
+// result. A nil next leaves total untouched, so "usage was not reported" stays
+// distinguishable from zero.
+//
+// Input/output/total and every additive Detail counter are summed. Two Detail
+// entries are not counters: context_window is the resolved model window (the
+// latest non-zero value wins instead of being added per call), and
+// context_tokens is the last request's occupancy, which lives in
+// Result.ContextTokens and is never added to the Detail sum. Every other Detail
+// key is treated as a counter, including keys this package does not know: a
+// provider-specific accounting field must survive a merge instead of being
+// dropped by a caller that only copies a fixed allow-list.
+func MergeTokenUsage(total, next *aop.TokenUsage) *aop.TokenUsage {
+	if next == nil {
+		return total
+	}
+	if total == nil {
+		total = &aop.TokenUsage{}
+	}
+	total.InputTokens += next.InputTokens
+	total.OutputTokens += next.OutputTokens
+	total.TotalTokens += next.TotalTokens
+	if next.Model != "" {
+		total.Model = next.Model
+	}
+	if len(next.Detail) == 0 {
+		return total
+	}
+	if total.Detail == nil {
+		total.Detail = make(map[string]uint64, len(next.Detail))
+	}
+	for key, value := range next.Detail {
+		switch key {
+		case "context_tokens":
+			// Per-request occupancy, tracked in Result.ContextTokens.
+		case "context_window":
+			if value > 0 {
+				total.Detail[key] = value
+			}
+		default:
+			total.Detail[key] += value
+		}
+	}
+	return total
+}

@@ -5,7 +5,9 @@ import (
 	"context"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/chainreactors/cyber/agent"
 	"github.com/chainreactors/cyber/agent/provider"
 	aop "github.com/chainreactors/cyber/aop"
 	"github.com/chainreactors/cyber/core/telemetry"
@@ -17,6 +19,31 @@ type countingProvider struct {
 	response *provider.ChatCompletionResponse
 	calls    int
 	requests []*provider.ChatCompletionRequest
+}
+
+// fastVerdictRetries removes the backoff wait for tests that exercise the retry
+// budget and the one-time truncation escalation.
+func fastVerdictRetries(t *testing.T) {
+	t.Helper()
+	previous := verdictRetryDelay
+	verdictRetryDelay = func(int) time.Duration { return 0 }
+	t.Cleanup(func() { verdictRetryDelay = previous })
+}
+
+// errorProvider always fails with the same typed error, so a test can count how
+// many attempts a failure costs and which budget each attempt requested.
+type errorProvider struct {
+	err      error
+	calls    int
+	requests []*provider.ChatCompletionRequest
+}
+
+func (p *errorProvider) Name() string { return "error" }
+
+func (p *errorProvider) ChatCompletion(_ context.Context, request *provider.ChatCompletionRequest) (*provider.ChatCompletionResponse, error) {
+	p.calls++
+	p.requests = append(p.requests, request)
+	return nil, p.err
 }
 
 func (p *countingProvider) Name() string { return "counting" }
@@ -89,6 +116,7 @@ func toolCallMessage(name string, args []byte) *aop.Message {
 // target data), and the truncation now costs one budget escalation, not three
 // identical attempts.
 func TestTruncatedVerdictWarningNamesTheResponseShape(t *testing.T) {
+	fastVerdictRetries(t)
 	var buf bytes.Buffer
 	args := []byte(`{"pass":`) // truncated JSON: the historical error
 	p := &countingProvider{response: &provider.ChatCompletionResponse{
@@ -101,6 +129,7 @@ func TestTruncatedVerdictWarningNamesTheResponseShape(t *testing.T) {
 		Logger:  telemetry.NewLogger(telemetry.LogConfig{Output: &buf}),
 		Prompts: evaluatorTestPrompts{},
 	})
+	firstBudget, escalatedBudget := e.verdictBudgets()
 
 	_, _, err := e.Evaluate(context.Background(), Request{Goal: "finish the task"})
 	if err == nil || !strings.Contains(err.Error(), "evaluate failed after 2 attempts: verdict answer truncated by the output limit") ||
@@ -110,8 +139,8 @@ func TestTruncatedVerdictWarningNamesTheResponseShape(t *testing.T) {
 	if p.calls != 2 {
 		t.Fatalf("provider calls = %d, want 2 (one normal, one escalated)", p.calls)
 	}
-	if p.requests[0].MaxTokens != verdictMaxTokens || p.requests[1].MaxTokens != verdictEscalatedMaxTokens {
-		t.Fatalf("output budgets = %d, %d; want %d then %d", p.requests[0].MaxTokens, p.requests[1].MaxTokens, verdictMaxTokens, verdictEscalatedMaxTokens)
+	if p.requests[0].MaxTokens != firstBudget || p.requests[1].MaxTokens != escalatedBudget {
+		t.Fatalf("output budgets = %d, %d; want %d then %d", p.requests[0].MaxTokens, p.requests[1].MaxTokens, firstBudget, escalatedBudget)
 	}
 	if !strings.Contains(provider.MessageText(p.requests[1].Messages[len(p.requests[1].Messages)-1]), "keep `reason` and `feedback` to one short sentence") {
 		t.Fatalf("escalated retry did not ask for a compact verdict: %+v", p.requests[1].Messages)
@@ -135,6 +164,7 @@ func TestTruncatedVerdictWarningNamesTheResponseShape(t *testing.T) {
 // A truncated verdict is recoverable when the escalation succeeds: the run keeps
 // its verdict and pays for two calls, not three.
 func TestTruncatedVerdictSucceedsAfterTheEscalatedRetry(t *testing.T) {
+	fastVerdictRetries(t)
 	var buf bytes.Buffer
 	p := &sequenceProvider{responses: []*provider.ChatCompletionResponse{
 		{
@@ -151,6 +181,7 @@ func TestTruncatedVerdictSucceedsAfterTheEscalatedRetry(t *testing.T) {
 		Logger:  telemetry.NewLogger(telemetry.LogConfig{Output: &buf}),
 		Prompts: evaluatorTestPrompts{},
 	})
+	firstBudget, escalatedBudget := e.verdictBudgets()
 
 	verdict, usage, err := e.Evaluate(context.Background(), Request{Goal: "finish the task"})
 	if err != nil {
@@ -159,8 +190,8 @@ func TestTruncatedVerdictSucceedsAfterTheEscalatedRetry(t *testing.T) {
 	if verdict == nil || !verdict.Pass || verdict.Reason != "done" {
 		t.Fatalf("verdict = %+v", verdict)
 	}
-	if p.calls != 2 || p.requests[1].MaxTokens != verdictEscalatedMaxTokens {
-		t.Fatalf("calls = %d, escalated budget = %d", p.calls, p.requests[1].MaxTokens)
+	if p.calls != 2 || p.requests[0].MaxTokens != firstBudget || p.requests[1].MaxTokens != escalatedBudget {
+		t.Fatalf("calls = %d, budgets = %d/%d; want %d/%d", p.calls, p.requests[0].MaxTokens, p.requests[1].MaxTokens, firstBudget, escalatedBudget)
 	}
 	if usage == nil || usage.OutputTokens != 2048+64 || usage.TotalTokens != 2048+64 {
 		t.Fatalf("usage = %+v, want both attempts counted", usage)
@@ -243,29 +274,28 @@ func TestVerdictPassOmitsRoundFieldsAndRejectsCaseDuplicates(t *testing.T) {
 
 // A different error on the escalated request must not spend another large request.
 func TestVerdictMixedFailureStopsAfterEscalation(t *testing.T) {
+	fastVerdictRetries(t)
 	p := &sequenceProvider{responses: []*provider.ChatCompletionResponse{
 		{Choices: []provider.Choice{{Message: toolCallMessage("verdict", []byte("{}")), FinishReason: "length"}}, Usage: &aop.TokenUsage{TotalTokens: 10}},
 		{Choices: []provider.Choice{{Message: toolCallMessage("other", []byte("{}")), FinishReason: "stop"}}, Usage: &aop.TokenUsage{TotalTokens: 20}},
 	}}
 	e := New(Config{Provider: p, Model: "test", MaxRetries: 3, Prompts: evaluatorTestPrompts{}})
+	firstBudget, escalatedBudget := e.verdictBudgets()
 	v, u, err := e.Evaluate(context.Background(), Request{Goal: "check"})
-	if err == nil || v != nil || p.calls != 2 || p.requests[1].MaxTokens != verdictEscalatedMaxTokens || u.GetTotalTokens() != 30 {
+	if err == nil || v != nil || p.calls != 2 || p.requests[0].MaxTokens != firstBudget || p.requests[1].MaxTokens != escalatedBudget || u.GetTotalTokens() != 30 {
 		t.Fatalf("calls=%d verdict=%v usage=%v err=%v", p.calls, v, u, err)
 	}
 }
 
-// Production saw the GLM endpoint report the empty reply as "API error (502)":
-// the model spent the whole output budget on reasoning and returned no content,
-// so the gateway could not return a normal finish_reason=length response. The
-// evaluator used to treat that as an ordinary transient failure and repeat the
-// identical 2048-token request three times. The failure is deterministic, so
-// the single escalation must also cover this error shape; the escalated attempt
-// asks for the compact verdict and uses the larger budget.
-func TestEmptyReplyReportedAsAPIErrorRecoversAfterTheEscalatedRetry(t *testing.T) {
+// An ordinary transient API error (here a 502) follows the normal retry
+// budget: the retry keeps the first budget and the unchanged prompt. Only a
+// typed output-limit truncation may spend the larger one-time budget.
+func TestTransientAPIErrorRetriesAtTheSameBudget(t *testing.T) {
+	fastVerdictRetries(t)
 	p := &failingThenVerdictProvider{
 		fail: &provider.APIError{
 			StatusCode: 502,
-			Message:    "Zhipu GLM: an empty reply (the model answered nothing) — cut at its length, the whole output spent on reasoning (the request's limit was 2048 tokens)",
+			Message:    "gateway upstream unavailable",
 		},
 		response: &provider.ChatCompletionResponse{
 			Choices: []provider.Choice{{Message: toolCallMessage("verdict", []byte(`{"pass":true,"continue":false,"reason":"done","feedback":"","inherit_context":false}`)), FinishReason: "tool_calls"}},
@@ -276,6 +306,7 @@ func TestEmptyReplyReportedAsAPIErrorRecoversAfterTheEscalatedRetry(t *testing.T
 		Provider: p, Model: "asked-model", MaxRetries: 3,
 		Prompts: evaluatorTestPrompts{},
 	})
+	firstBudget, _ := e.verdictBudgets()
 
 	verdict, usage, err := e.Evaluate(context.Background(), Request{Goal: "finish the task"})
 	if err != nil {
@@ -285,16 +316,146 @@ func TestEmptyReplyReportedAsAPIErrorRecoversAfterTheEscalatedRetry(t *testing.T
 		t.Fatalf("verdict = %+v", verdict)
 	}
 	if p.calls != 2 {
-		t.Fatalf("provider calls = %d, want 2 (one failed, one escalated)", p.calls)
+		t.Fatalf("provider calls = %d, want 2 (one failed, one ordinary retry)", p.calls)
 	}
-	if p.requests[0].MaxTokens != verdictMaxTokens || p.requests[1].MaxTokens != verdictEscalatedMaxTokens {
-		t.Fatalf("output budgets = %d, %d; want %d then %d", p.requests[0].MaxTokens, p.requests[1].MaxTokens, verdictMaxTokens, verdictEscalatedMaxTokens)
+	for i, request := range p.requests {
+		if request.MaxTokens != firstBudget {
+			t.Fatalf("request %d budget = %d, want the unchanged first budget %d for an ordinary error", i+1, request.MaxTokens, firstBudget)
+		}
 	}
 	last := p.requests[1].Messages[len(p.requests[1].Messages)-1]
-	if !strings.Contains(provider.MessageText(last), "keep `reason` and `feedback` to one short sentence") {
-		t.Fatalf("escalated retry did not ask for a compact verdict: %+v", p.requests[1].Messages)
+	if strings.Contains(provider.MessageText(last), "keep `reason` and `feedback` to one short sentence") {
+		t.Fatal("ordinary transient retry used the truncation compact-verdict instruction")
 	}
 	if usage == nil || usage.TotalTokens != 64 {
 		t.Fatalf("usage = %+v, want the successful attempt counted", usage)
+	}
+}
+
+// Plain 429 and 500 failures must keep the documented MaxRetries budget instead
+// of stopping after the second attempt; each attempt stays at the first output
+// budget, and a retryable status plus a transient-looking body is not allowed to
+// turn a non-retryable 4xx into a retry.
+func TestTransientVerdictErrorsKeepMaxRetries(t *testing.T) {
+	fastVerdictRetries(t)
+	for _, test := range []struct {
+		name        string
+		err         error
+		wantCalls   int
+		wantAttempt string
+	}{
+		{
+			name:        "429_rate_limit",
+			err:         &provider.APIError{StatusCode: 429, Message: "rate limit exceeded"},
+			wantCalls:   3,
+			wantAttempt: "after 3 attempts",
+		},
+		{
+			name:        "500_server_error",
+			err:         &provider.APIError{StatusCode: 500, Message: "internal server error"},
+			wantCalls:   3,
+			wantAttempt: "after 3 attempts",
+		},
+		{
+			name:        "400_rejected_request_fails_fast",
+			err:         &provider.APIError{StatusCode: 400, Message: "connection reset by peer"},
+			wantCalls:   1,
+			wantAttempt: "after 1 attempts",
+		},
+		{
+			name:        "in_stream_quota_is_permanent",
+			err:         &provider.APIError{Type: "insufficient_quota", Message: "no credit"},
+			wantCalls:   1,
+			wantAttempt: "after 1 attempts",
+		},
+		{
+			name:        "in_stream_api_error_is_transport",
+			err:         &provider.APIError{Type: "api_error", Message: "gateway link dropped"},
+			wantCalls:   3,
+			wantAttempt: "after 3 attempts",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			p := &errorProvider{err: test.err}
+			e := New(Config{Provider: p, Model: "test", MaxRetries: 3, Prompts: evaluatorTestPrompts{}})
+			firstBudget, _ := e.verdictBudgets()
+			_, usage, err := e.Evaluate(context.Background(), Request{Goal: "check"})
+			if err == nil || !strings.Contains(err.Error(), test.wantAttempt) {
+				t.Fatalf("error = %v, want %q", err, test.wantAttempt)
+			}
+			if usage != nil {
+				t.Fatalf("usage = %+v, want nil when no attempt reported tokens", usage)
+			}
+			if p.calls != test.wantCalls {
+				t.Fatalf("calls = %d, want %d", p.calls, test.wantCalls)
+			}
+			for i, request := range p.requests {
+				if request.MaxTokens != firstBudget {
+					t.Fatalf("request %d budget = %d, want %d", i+1, request.MaxTokens, firstBudget)
+				}
+			}
+		})
+	}
+}
+
+// The verdict output budget is derived from the model's configured output cap
+// and resolved context window, not from fixed verdict constants. A small window
+// bounds the request so its output can coexist with its prompt.
+func TestVerdictBudgetsDeriveFromModelCapAndContextWindow(t *testing.T) {
+	for _, test := range []struct {
+		name      string
+		config    Config
+		wantFirst int
+		wantMax   int
+	}{
+		{name: "default_harness_cap", config: Config{Model: "unknown-model"}, wantFirst: 8192, wantMax: 16384},
+		{name: "configured_output_cap", config: Config{Model: "asked-model", MaxTokens: 32768, ContextWindow: 1_000_000}, wantFirst: 16384, wantMax: 32768},
+		{name: "small_configured_cap", config: Config{Model: "asked-model", MaxTokens: 4096, ContextWindow: 128000}, wantFirst: 2048, wantMax: 4096},
+		{name: "small_context_window_bounds_cap", config: Config{Model: "asked-model", MaxTokens: 16384, ContextWindow: 8192}, wantFirst: 1024, wantMax: 2048},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			e := New(test.config)
+			first, escalated := e.verdictBudgets()
+			if first != test.wantFirst || escalated != test.wantMax {
+				t.Fatalf("budgets = %d/%d, want %d/%d", first, escalated, test.wantFirst, test.wantMax)
+			}
+		})
+	}
+
+	// UseMaxTokens adopts the owning agent's cap but never overrides an explicit
+	// evaluator configuration.
+	e := New(Config{Model: "asked-model", ContextWindow: 1_000_000})
+	e.UseMaxTokens(32768)
+	if first, escalated := e.verdictBudgets(); first != 16384 || escalated != 32768 {
+		t.Fatalf("adopted budgets = %d/%d, want 16384/32768", first, escalated)
+	}
+	explicit := New(Config{Model: "asked-model", ContextWindow: 1_000_000, MaxTokens: 4096})
+	explicit.UseMaxTokens(32768)
+	if first, escalated := explicit.verdictBudgets(); first != 2048 || escalated != 4096 {
+		t.Fatalf("explicit budgets were overwritten: %d/%d, want 2048/4096", first, escalated)
+	}
+}
+
+// The agent's own MaxTokens reaches the verdict budget through RunWithEval: a
+// model configured for 32768 output tokens must not silently clamp the verdict
+// to the harness default.
+func TestRunWithEvalAdoptsAgentMaxTokensForTruncationEscalation(t *testing.T) {
+	fastVerdictRetries(t)
+	executor := &fixedProvider{response: executorReply(&aop.TokenUsage{InputTokens: 10, OutputTokens: 5, TotalTokens: 15})}
+	judge := &sequenceProvider{responses: []*provider.ChatCompletionResponse{
+		{Choices: []provider.Choice{{Message: toolCallMessage("verdict", []byte(`{"pass":`)), FinishReason: "length"}}},
+		{Choices: []provider.Choice{{Message: toolCallMessage("verdict", []byte(`{"pass":true,"continue":false,"reason":"done","feedback":"","inherit_context":true}`)), FinishReason: "tool_calls"}}},
+	}}
+	ag := agent.NewAgent(agent.Config{Loop: agent.StandardLoop{}, Provider: executor, Model: "asked-model", MaxTokens: 32768, ContextWindow: 1_000_000})
+	_, verdict, err := RunWithEval(context.Background(), ag,
+		NewLoopConfig(judge, "asked-model", nil, evaluatorTestPrompts{}, "finish the task", "finish it", "1"))
+	if err != nil {
+		t.Fatalf("RunWithEval() error = %v", err)
+	}
+	if verdict == nil || !verdict.Pass {
+		t.Fatalf("verdict = %+v", verdict)
+	}
+	if judge.calls != 2 || judge.requests[0].MaxTokens != 16384 || judge.requests[1].MaxTokens != 32768 {
+		t.Fatalf("calls=%d budgets=%d/%d, want 2 calls at 16384 then 32768", judge.calls, judge.requests[0].MaxTokens, judge.requests[1].MaxTokens)
 	}
 }

@@ -97,7 +97,7 @@ func builtinCommands() []Command {
 		{Spec: &types.CommandSpec{Name: "/compact", Usage: "/compact [focus]", Description: "压缩当前 Agent 上下文"}, AdvertiseRemote: true, rotation: true, Handler: func(ctx context.Context, s *Session, args []string) (*types.CommandResult, error) {
 			return s.rotateCommand(ctx, coretool.JoinCommandLine("/compact", args))
 		}},
-		{Spec: &types.CommandSpec{Name: "/resume", Usage: "/resume <path>", Description: "恢复已保存会话（只能读取会话工作目录内的文件）"}, AdvertiseRemote: true, rotation: true, Handler: func(ctx context.Context, s *Session, args []string) (*types.CommandResult, error) {
+		{Spec: &types.CommandSpec{Name: "/resume", Usage: "/resume <path>", Description: "从已保存的会话历史恢复并续接到新会话"}, AdvertiseRemote: true, rotation: true, Handler: func(ctx context.Context, s *Session, args []string) (*types.CommandResult, error) {
 			if len(args) == 0 {
 				return nil, fmt.Errorf("/resume 需要会话历史文件路径")
 			}
@@ -106,10 +106,7 @@ func builtinCommands() []Command {
 				return nil, fmt.Errorf("会话未就绪")
 			}
 			workspace := strings.TrimSpace(state.agent.ConfigSnapshot().WorkDir)
-			if workspace == "" {
-				return nil, fmt.Errorf("/resume 需要会话工作目录，拒绝读取工作目录外的文件")
-			}
-			target, err := resumePathWithin(workspace, args[0])
+			target, err := resumeTargetPath(workspace, strings.Join(args, " "))
 			if err != nil {
 				return nil, err
 			}
@@ -118,11 +115,7 @@ func builtinCommands() []Command {
 				return nil, err
 			}
 			line := coretool.JoinCommandLine("/resume", args)
-			// The rotated session id is also the structured SessionId on the
-			// result (filled by Session.Command after the rotation), so a remote
-			// caller does not have to parse this sentence. The sentence keeps the
-			// id for the console reader.
-			outcome := commandText(line, CommandPresentationPlain, fmt.Sprintf("已恢复 %d 条消息：%s（session=%s）", count, target, s.ID()))
+			outcome := commandText(line, CommandPresentationPlain, fmt.Sprintf("已恢复 %d 条消息：%s", count, target))
 			if next := s.currentState(); next != nil {
 				next.emitCommandResult(outcome.result)
 			}
@@ -179,34 +172,23 @@ func builtinCommands() []Command {
 	}
 }
 
-// resumePathWithin resolves a /resume path against the session workspace and
-// refuses anything outside it. A remote session may already read its own
-// workspace through its file tools; /resume must not widen that to arbitrary
-// host files (another project's history, configuration, or evidence).
-func resumePathWithin(workspace, raw string) (string, error) {
+// resumeTargetPath resolves a relative /resume path against the session
+// workspace. Absolute paths and paths outside the workspace stay valid: the
+// caller supplies the history file, as with any other session input.
+func resumeTargetPath(workspace, raw string) (string, error) {
 	raw = strings.TrimSpace(raw)
 	if raw == "" {
 		return "", fmt.Errorf("/resume 需要会话历史文件路径")
+	}
+	if filepath.IsAbs(raw) {
+		return raw, nil
+	}
+	if workspace == "" {
+		return filepath.Abs(raw)
 	}
 	absWork, err := filepath.Abs(workspace)
 	if err != nil {
 		return "", fmt.Errorf("会话工作目录无效：%w", err)
 	}
-	target := raw
-	if !filepath.IsAbs(target) {
-		target = filepath.Join(absWork, target)
-	}
-	realWork, err := filepath.EvalSymlinks(absWork)
-	if err != nil {
-		return "", fmt.Errorf("会话工作目录不可解析：%w", err)
-	}
-	realTarget, err := filepath.EvalSymlinks(target)
-	if err != nil {
-		return "", fmt.Errorf("/resume 文件不可读：%w", err)
-	}
-	rel, err := filepath.Rel(realWork, realTarget)
-	if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("/resume 只能读取会话工作目录内的文件")
-	}
-	return realTarget, nil
+	return filepath.Join(absWork, raw), nil
 }

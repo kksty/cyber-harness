@@ -13,3 +13,4 @@ go.sum text eol=lf
 
 # read-contract snapshot is byte-compared and its descriptions are SHA-checked.
 exts/sakerread/testdata/read-contract.json text eol=lf
+exts/sakerread/testdata/read-contract-layered.json text eol=lf

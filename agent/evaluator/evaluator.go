@@ -22,23 +22,6 @@ const (
 	maxResultPreview  = 200
 	maxOutputPreview  = 3000
 	maxTraceSize      = 16000
-
-	// verdictMaxTokens bounds a normal verdict answer: one tool call plus the
-	// model's own reasoning. Two thousand was cutting reasoning-heavy models
-	// mid-arguments, which delivers an unusable verdict and still bills the
-	// whole context. 8192 is the budget the single escalation used to prove
-	// recoverable, so asking for it up front avoids the predictable first
-	// failure.
-	verdictMaxTokens = 8192
-	// verdictEscalatedMaxTokens is the single larger budget used when a verdict
-	// attempt produced no usable answer. A provider may report the same
-	// condition (the whole output spent on reasoning, no content left) as a
-	// truncated response or as an API error; neither is worth repeating at the
-	// same budget, which reproduces the failure and pays for the same context.
-	// 16384 is the harness's default per-response output cap (agent
-	// DefaultMaxTokens), so the escalated request stays within what the same
-	// endpoint already serves for the agent.
-	verdictEscalatedMaxTokens = 16384
 )
 
 // verdictCompactRetryInstruction is appended to the user prompt for the one
@@ -57,8 +40,12 @@ type Config struct {
 	Model         string
 	MaxRetries    int
 	ContextWindow int
-	Logger        telemetry.Logger
-	Prompts       prompt.Resolver
+	// MaxTokens is the per-response output cap of the model serving evaluator
+	// requests. Zero adopts the owning agent's configured cap (or
+	// agent.DefaultMaxTokens when the evaluator is used standalone).
+	MaxTokens int
+	Logger    telemetry.Logger
+	Prompts   prompt.Resolver
 }
 
 // Verdict is the evaluator's answer for one round. Pass ends the loop as a
@@ -106,16 +93,10 @@ type Evaluator struct {
 	// its configured window can replace that guess, and must not replace one the
 	// caller picked deliberately.
 	windowExplicit bool
-	// lastModel is the model the endpoint reported serving the most recent
-	// judgement. An endpoint that routes can answer with a different name than
-	// the one asked for, and that name is the only handle on why a usage field is
-	// missing. Read it through LastModel; it is not a judgement input.
-	lastModel string
+	// maxTokensExplicit records that Config carried its own per-response output
+	// cap; UseMaxTokens then leaves it alone.
+	maxTokensExplicit bool
 }
-
-// LastModel returns the model name the endpoint reported for the most recent
-// judgement, empty when the endpoint did not report one.
-func (e *Evaluator) LastModel() string { return e.lastModel }
 
 func New(cfg Config) *Evaluator {
 	if cfg.MaxRetries <= 0 {
@@ -125,10 +106,11 @@ func New(cfg Config) *Evaluator {
 	if cfg.ContextWindow <= 0 {
 		cfg.ContextWindow = agentpkg.ModelContextWindow(cfg.Model)
 	}
+	maxTokensExplicit := cfg.MaxTokens > 0
 	if cfg.Logger == nil {
 		cfg.Logger = telemetry.NopLogger()
 	}
-	return &Evaluator{cfg: cfg, windowExplicit: windowExplicit}
+	return &Evaluator{cfg: cfg, windowExplicit: windowExplicit, maxTokensExplicit: maxTokensExplicit}
 }
 
 // UseContextWindow adopts window when the evaluator was not given one. The
@@ -140,6 +122,42 @@ func (e *Evaluator) UseContextWindow(window int) {
 		return
 	}
 	e.cfg.ContextWindow = window
+}
+
+// UseMaxTokens adopts the owning agent's per-response output cap when the
+// evaluator was not given one. An explicit evaluator cap wins.
+func (e *Evaluator) UseMaxTokens(tokens int) {
+	if e == nil || e.maxTokensExplicit || tokens <= 0 {
+		return
+	}
+	e.cfg.MaxTokens = tokens
+}
+
+// verdictBudgets derives the first and the one-time escalated output budgets
+// from the model's configured per-response cap and the resolved context window
+// instead of hard-coding an empirical pair. The first verdict request spends
+// half of what the model may emit for one response; a truncation retry may spend
+// the full cap. A response is not allowed to use more than a quarter of the
+// context window, so a small window cannot ask for an answer larger than the
+// prompt it must read.
+func (e *Evaluator) verdictBudgets() (first, escalated int) {
+	escalated = e.cfg.MaxTokens
+	if escalated <= 0 {
+		escalated = agentpkg.DefaultMaxTokens
+	}
+	if window := e.cfg.ContextWindow; window > 0 {
+		if limit := window / 4; limit > 0 && escalated > limit {
+			escalated = limit
+		}
+	}
+	if escalated < 1 {
+		escalated = 1
+	}
+	first = escalated / 2
+	if first < 1 {
+		first = 1
+	}
+	return first, escalated
 }
 
 // Evaluate judges one round and returns the tokens that judgement cost. The
@@ -177,7 +195,8 @@ func (e *Evaluator) Evaluate(ctx context.Context, req Request) (*Verdict, *aop.T
 
 	var lastErr error
 	var usage *aop.TokenUsage
-	maxTokens := verdictMaxTokens
+	firstBudget, escalatedBudget := e.verdictBudgets()
+	maxTokens := firstBudget
 	escalated := false
 	retryPrompt := requestPrompt
 	attempts := 0
@@ -186,54 +205,109 @@ func (e *Evaluator) Evaluate(ctx context.Context, req Request) (*Verdict, *aop.T
 		v, attemptUsage, err := e.call(ctx, systemResult.Prompt, retryPrompt, maxTokens)
 		// Every attempt that reached the provider consumed tokens, including the
 		// failed ones: a retry is not free.
-		usage = addTokenUsage(usage, attemptUsage)
+		usage = agentpkg.MergeTokenUsage(usage, attemptUsage)
 		if err == nil {
 			return v, usage, nil
 		}
 		lastErr = err
-		e.cfg.Logger.Warnf("evaluate attempt %d failed: %s", attempt+1, err)
-		// A verdict request that produced no usable answer is retried once with a
-		// larger output budget and a compact-answer instruction, then reported.
-		// Neither a cut-off answer nor an endpoint returning the empty reply as
-		// an API error is transient: repeating the identical request pays for the
-		// same context and reproduces the same failure.
-		if escalated {
-			return nil, usage, fmt.Errorf("evaluate failed after %d attempts: %w", attempt+1, err)
+		e.cfg.Logger.Warnf("evaluate attempt %d failed: %s", attempts, err)
+		if ctx.Err() != nil {
+			return nil, usage, ctx.Err()
 		}
-		if attempt >= e.cfg.MaxRetries-1 {
+		// Only an answer the endpoint itself marked as cut by its output limit
+		// gets the one-time larger budget and the compact-answer instruction.
+		// Every other failure keeps the typed retry budget below.
+		if errors.Is(err, errVerdictTruncated) {
+			if escalated {
+				return nil, usage, fmt.Errorf("evaluate failed after %d attempts: %w", attempts, err)
+			}
+			if attempt >= e.cfg.MaxRetries-1 {
+				break
+			}
+			escalated = true
+			maxTokens = escalatedBudget
+			retryPrompt = requestPrompt + verdictCompactRetryInstruction
+			e.cfg.Logger.Warnf("evaluator verdict truncated at max_tokens=%d; retrying once with max_tokens=%d and a compact verdict instruction", firstBudget, maxTokens)
+			if waitErr := waitVerdictRetry(ctx, attempt); waitErr != nil {
+				return nil, usage, waitErr
+			}
+			continue
+		}
+		// Once the larger request was spent, any failure ends evaluation: the one
+		// escalation is not a fresh retry budget.
+		if escalated {
+			return nil, usage, fmt.Errorf("evaluate failed after %d attempts: %w", attempts, err)
+		}
+		if !retryableVerdictError(err) || attempt >= e.cfg.MaxRetries-1 {
 			break
 		}
-		escalated = true
-		maxTokens = verdictEscalatedMaxTokens
-		retryPrompt = requestPrompt + verdictCompactRetryInstruction
-		e.cfg.Logger.Warnf("evaluator attempt failed; retrying once with max_tokens=%d and a compact verdict instruction", maxTokens)
-		select {
-		case <-time.After(time.Second):
-		case <-ctx.Done():
-			return nil, usage, ctx.Err()
+		if waitErr := waitVerdictRetry(ctx, attempt); waitErr != nil {
+			return nil, usage, waitErr
 		}
 	}
 	return nil, usage, fmt.Errorf("evaluate failed after %d attempts: %w", attempts, lastErr)
 }
 
-// addTokenUsage sums two usage records. A nil next leaves total untouched, so
-// "the provider did not report usage" and "usage was zero" stay distinguishable.
-func addTokenUsage(total, next *aop.TokenUsage) *aop.TokenUsage {
-	if next == nil {
-		return total
+// verdictRetryDelay is the backoff before another verdict attempt. It is a
+// package variable so tests can exercise the retry budget without wall-clock
+// waits; production uses the increasing backoff.
+var verdictRetryDelay = func(attempt int) time.Duration {
+	return time.Duration(attempt+1) * time.Second
+}
+
+// waitVerdictRetry is the backoff before another verdict attempt.
+func waitVerdictRetry(ctx context.Context, attempt int) error {
+	timer := time.NewTimer(verdictRetryDelay(attempt))
+	defer timer.Stop()
+	select {
+	case <-timer.C:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
 	}
-	if total == nil {
-		total = &aop.TokenUsage{Detail: map[string]uint64{}}
+}
+
+// retryableVerdictError applies the provider's typed error contract to an
+// ordinary failed verdict attempt. HTTP status is authoritative for
+// *provider.APIError, so a 4xx refusal is not retried because its message looks
+// transient. An error object delivered inside an HTTP 200 response has
+// StatusCode 0; it is classified by its structured type/code and never by
+// message text: permanent vendor refusals fail fast, transport-class errors
+// retry. Untyped failures (network, decode) keep the historical retry budget.
+func retryableVerdictError(err error) bool {
+	if err == nil {
+		return false
 	}
-	if total.Detail == nil {
-		total.Detail = map[string]uint64{}
+	if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return false
 	}
-	total.InputTokens += next.InputTokens
-	total.OutputTokens += next.OutputTokens
-	total.TotalTokens += next.TotalTokens
-	total.Detail["cache_read"] += next.Detail["cache_read"]
-	total.Detail["cache_write"] += next.Detail["cache_write"]
-	return total
+	if errors.Is(err, provider.ErrCallTimeout) || errors.Is(err, provider.ErrStreamStalled) || errors.Is(err, provider.ErrStreamIncomplete) {
+		return true
+	}
+	var apiErr *provider.APIError
+	if errors.As(err, &apiErr) {
+		if apiErr.StatusCode != 0 {
+			return apiErr.IsRetryable()
+		}
+		return inStreamVerdictErrorRetryable(apiErr)
+	}
+	return true
+}
+
+// inStreamVerdictErrorRetryable classifies a status-less API error by its
+// structured vendor error type/code. Unknown types are treated as transport
+// failures (the response was already an HTTP 200 that only carried an error
+// object), while known refusal categories stay permanent.
+func inStreamVerdictErrorRetryable(apiErr *provider.APIError) bool {
+	for _, field := range []string{apiErr.Type, apiErr.Code} {
+		switch strings.ToLower(strings.TrimSpace(field)) {
+		case "insufficient_quota", "quota_exceeded", "invalid_request_error", "invalid_request",
+			"authentication_error", "permission_error", "not_found_error", "billing_error",
+			"payment_required", "request_too_large", "content_policy_violation":
+			return false
+		}
+	}
+	return true
 }
 
 var verdictRequired = []string{"pass", "continue", "reason", "feedback", "inherit_context"}
@@ -335,7 +409,6 @@ func (e *Evaluator) call(ctx context.Context, systemPrompt, userPrompt string, m
 	if err != nil {
 		return nil, nil, fmt.Errorf("LLM call: %w", err)
 	}
-	e.lastModel = resp.Model
 	if len(resp.Choices) == 0 {
 		return nil, resp.Usage, fmt.Errorf("no choices returned")
 	}

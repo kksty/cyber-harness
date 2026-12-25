@@ -24,8 +24,11 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
+
+	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 )
 
 func TestNormalizeNucleiStyleArgs(t *testing.T) {
@@ -225,9 +228,12 @@ http:
 	}
 
 	proxyURL := "http://" + listener.Addr().String()
-	loaded, err := loadNeutronTemplatePaths(t.Context(), []string{path}, nil, proxyURL)
+	loaded, coverage, err := loadNeutronTemplatePaths(t.Context(), []string{path}, nil, proxyURL)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if coverage.Paths != 1 || coverage.Parsed != 1 || coverage.Compiled != 1 {
+		t.Fatalf("coverage = %+v, want one parsed and compiled template", coverage)
 	}
 	if len(loaded) != 1 || len(loaded[0].GetRequests()) != 1 {
 		t.Fatalf("loaded templates = %#v, want one HTTP template", loaded)
@@ -365,9 +371,12 @@ http:
       - '{{BaseURL}}'
 `
 	// 1. -t - reads template from execution.Stdin.
-	loaded, err := loadNeutronTemplatePaths(t.Context(), []string{"-"}, strings.NewReader(tmplYAML), "")
+	loaded, coverage, err := loadNeutronTemplatePaths(t.Context(), []string{"-"}, strings.NewReader(tmplYAML), "")
 	if err != nil {
 		t.Fatalf("loadNeutronTemplatePaths(-): %v", err)
+	}
+	if coverage.Paths != 1 || coverage.Parsed != 1 || coverage.Compiled != 1 {
+		t.Fatalf("stdin template coverage = %+v, want one parsed and compiled template", coverage)
 	}
 	if len(loaded) != 1 || loaded[0].Id != "stdin-poc" {
 		t.Fatalf("loaded = %#v, want [stdin-poc]", loaded)
@@ -901,5 +910,406 @@ network:
 	}
 	if netRecord.Matched || netRecord.Error != "" || !netRecord.ProtocolComplete {
 		t.Fatalf("expected unmatched complete network probe, got %+v", netRecord)
+	}
+}
+
+const neutronFixtureHTTP = `id: fixture-http
+info:
+  name: fixture-http
+  severity: low
+http:
+  - method: GET
+    path:
+      - '{{BaseURL}}/'
+    matchers:
+      - type: word
+        words:
+          - fixture-ok
+`
+
+const neutronFixtureUnsupported = `id: fixture-javascript
+info:
+  name: fixture-javascript
+  severity: low
+javascript:
+  - code: |
+      log("fixture")
+`
+
+func writeNeutronFixtureFile(t *testing.T, path, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func writeNeutronCoverageFixture(t *testing.T, dir string) {
+	t.Helper()
+	writeNeutronFixtureFile(t, filepath.Join(dir, "http.yaml"), neutronFixtureHTTP)
+	writeNeutronFixtureFile(t, filepath.Join(dir, "unsupported.yaml"), neutronFixtureUnsupported)
+}
+
+func decodeNeutronJSONLines(t *testing.T, label, content string) []map[string]any {
+	t.Helper()
+	var records []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(content), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("%s line %q is not JSON: %v", label, line, err)
+		}
+		records = append(records, record)
+	}
+	return records
+}
+
+// The template-set default belongs to the tool: without -t only the built-in
+// set runs, and a -t load replaces that set instead of adding to it.
+func TestQuickReferenceStatesTemplateSetDefault(t *testing.T) {
+	quick := New(nil, nil).QuickReference()
+	for _, want := range []string{"replace the built-in set", "built-in set only"} {
+		if !strings.Contains(quick, want) {
+			t.Fatalf("QuickReference missing template-set default %q: %s", want, quick)
+		}
+	}
+}
+
+func TestRestrictTemplatesHelpTextMatchesBehavior(t *testing.T) {
+	usage := strings.Join(strings.Fields(New(nil, nil).Usage()), " ")
+	for _, want := range []string{"already implied when --templates is given", "alone, with no --templates, it selects nothing"} {
+		if !strings.Contains(usage, want) {
+			t.Fatalf("--restrict-templates help missing %q:\n%s", want, usage)
+		}
+	}
+
+	// Alone with no -t there is nothing to select; the run must fail instead of
+	// silently falling back to the built-in template set.
+	cmd := New(newTestNeutronEngine(t, testTemplate("embedded", "low", "embedded", "")), nil)
+	var out bytes.Buffer
+	_, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"--template-list", "--restrict-templates"},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "no templates selected") {
+		t.Fatalf("--restrict-templates without -t err = %v, want no templates selected", err)
+	}
+}
+
+// A template file can parse and still be dropped at compile time (protocol the
+// engine does not implement). The coverage count is what turns that silent drop
+// into a number the caller can see and report.
+func TestLoadNeutronTemplatePathsReportsCompileTimeDrops(t *testing.T) {
+	dir := t.TempDir()
+	writeNeutronCoverageFixture(t, dir)
+
+	loaded, coverage, err := loadNeutronTemplatePaths(t.Context(), []string{dir}, nil, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if coverage.Paths != 1 {
+		t.Fatalf("paths = %d, want 1", coverage.Paths)
+	}
+	if coverage.Parsed != 2 {
+		t.Fatalf("parsed = %d, want 2 (both files parse; one protocol is unsupported)", coverage.Parsed)
+	}
+	if coverage.Compiled != 1 || len(loaded) != 1 {
+		t.Fatalf("compiled = %d loaded = %d, want 1 (unsupported protocol dropped)", coverage.Compiled, len(loaded))
+	}
+	if coverage.Dropped() != 1 {
+		t.Fatalf("dropped = %d, want 1", coverage.Dropped())
+	}
+	if loaded[0].Id != "fixture-http" {
+		t.Fatalf("loaded = %v, want fixture-http", loaded[0].Id)
+	}
+}
+
+func TestLoadNeutronTemplatePathsRejectsInvalidYAMLWithoutPartialLoad(t *testing.T) {
+	dir := t.TempDir()
+	validPath := filepath.Join(dir, "valid.yaml")
+	writeNeutronFixtureFile(t, validPath, neutronFixtureHTTP)
+	brokenPath := filepath.Join(dir, "broken.yaml")
+	writeNeutronFixtureFile(t, brokenPath, "id: [unterminated\ninfo:\n  name: broken\n")
+
+	loaded, coverage, err := loadNeutronTemplatePaths(t.Context(), []string{validPath, brokenPath}, nil, "")
+	if err == nil {
+		t.Fatal("invalid YAML loaded without error")
+	}
+	if !strings.Contains(err.Error(), "load templates") || !strings.Contains(err.Error(), "broken.yaml") {
+		t.Fatalf("invalid YAML error = %v, want failing path named", err)
+	}
+	if len(loaded) != 0 || coverage != (templateCoverage{}) {
+		t.Fatalf("invalid YAML returned partial load: loaded=%v coverage=%+v", templateIDs(loaded), coverage)
+	}
+
+	// A broken template path must fail the whole run instead of being reported
+	// as an empty or clean scan.
+	cmd := New(newTestNeutronEngine(t, testTemplate("embedded", "low", "embedded", "")), nil)
+	var stdout, stderr bytes.Buffer
+	_, err = cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", brokenPath, "-i", "http://127.0.0.1:1", "-j"},
+		Stdout: &stdout,
+		Stderr: &stderr,
+	})
+	if err == nil || !strings.Contains(err.Error(), "load templates") {
+		t.Fatalf("run with invalid YAML err = %v, want load failure", err)
+	}
+	if strings.Contains(stdout.String(), "template coverage") || strings.Contains(stderr.String(), "template coverage") {
+		t.Fatalf("invalid YAML emitted a coverage notice: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+// The drop count must reach the model through the tool result, not only the
+// host log; a clean run must print nothing.
+func TestEmitCoverageWritesOnlyWhenTemplatesAreDropped(t *testing.T) {
+	var dropped bytes.Buffer
+	emitCoverage(&dropped, templateCoverage{Paths: 1, Parsed: 3, Compiled: 2})
+	line := dropped.String()
+	for _, want := range []string{"parsed=3", "compiled=2", "dropped=1", "unsupported protocol", "invalid template body"} {
+		if !strings.Contains(line, want) {
+			t.Fatalf("coverage notice missing %q: %q", want, line)
+		}
+	}
+
+	var clean bytes.Buffer
+	emitCoverage(&clean, templateCoverage{Paths: 1, Parsed: 2, Compiled: 2})
+	if clean.Len() != 0 {
+		t.Fatalf("clean coverage wrote a notice: %q", clean.String())
+	}
+
+	// A direct caller may leave stderr unset; that must not panic.
+	emitCoverage(nil, templateCoverage{Parsed: 2, Compiled: 1})
+}
+
+func TestRunNeutronCoverageNoticeKeepsJSONAndOutputFileClean(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = w.Write([]byte("fixture-ok"))
+	}))
+	defer srv.Close()
+
+	dir := t.TempDir()
+	writeNeutronCoverageFixture(t, filepath.Join(dir, "templates"))
+	cmd := New(newTestNeutronEngine(t, testTemplate("embedded", "low", "embedded", "")), nil)
+
+	// 1. -j -o: stdout and the -o file stay pure JSON lines; the notice goes to stderr.
+	outFile := filepath.Join(dir, "out.jsonl")
+	var stdout, stderr bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", "templates", "-i", srv.URL, "-j", "-o", outFile},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron -t templates -j -o failed: %v", err)
+	}
+	for label, content := range map[string]string{"stdout": stdout.String(), "output file": mustReadNeutronFile(t, outFile)} {
+		records := decodeNeutronJSONLines(t, label, content)
+		if len(records) != 1 || records[0]["template_id"] != "fixture-http" || records[0]["matched"] != true {
+			t.Fatalf("%s records = %#v, want one matched fixture-http record", label, records)
+		}
+		if strings.Contains(content, "template coverage") || strings.Contains(content, "parsed=") {
+			t.Fatalf("%s was polluted by coverage notice: %q", label, content)
+		}
+	}
+	if !strings.Contains(stderr.String(), "template coverage: parsed=2 compiled=1 dropped=1") {
+		t.Fatalf("stderr missing coverage notice: %q", stderr.String())
+	}
+
+	// 2. -j without -o: the same notice stays on stderr and stdout stays JSON.
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", "templates", "-i", srv.URL, "-j"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron -t templates -j failed: %v", err)
+	}
+	records := decodeNeutronJSONLines(t, "json stdout", stdout.String())
+	if len(records) != 1 || records[0]["template_id"] != "fixture-http" {
+		t.Fatalf("json stdout records = %#v, want one fixture-http record", records)
+	}
+	if strings.Contains(stdout.String(), "template coverage") {
+		t.Fatalf("json stdout polluted by coverage notice: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "template coverage: parsed=2 compiled=1 dropped=1") {
+		t.Fatalf("json stderr missing coverage notice: %q", stderr.String())
+	}
+
+	// 3. --template-list: the list stays clean in stdout and in -o; drops go to stderr.
+	listFile := filepath.Join(dir, "list.txt")
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", "templates", "--template-list", "-o", listFile},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron --template-list failed: %v", err)
+	}
+	for label, content := range map[string]string{"stdout": stdout.String(), "list file": mustReadNeutronFile(t, listFile)} {
+		if !strings.Contains(content, "fixture-http") || strings.Contains(content, "fixture-javascript") || strings.Contains(content, "template coverage") {
+			t.Fatalf("%s list = %q, want only the compiled template", label, content)
+		}
+	}
+	if !strings.Contains(stderr.String(), "template coverage: parsed=2 compiled=1 dropped=1") {
+		t.Fatalf("template-list stderr missing coverage notice: %q", stderr.String())
+	}
+
+	// 4. A clean -t load must not print a coverage notice.
+	cleanDir := filepath.Join(dir, "clean")
+	writeNeutronFixtureFile(t, filepath.Join(cleanDir, "http.yaml"), neutronFixtureHTTP)
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-t", "clean", "-i", srv.URL, "-j"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("neutron clean -t failed: %v", err)
+	}
+	if strings.Contains(stderr.String(), "template coverage") {
+		t.Fatalf("clean -t printed a coverage notice: %q", stderr.String())
+	}
+}
+
+func mustReadNeutronFile(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s: %v", path, err)
+	}
+	return string(data)
+}
+
+func TestRunNeutronLocalRunnerEmitsCoverageWithoutPollutingJSONOrTemplateList(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		_, _ = w.Write([]byte("fixture-ok"))
+	}))
+	defer srv.Close()
+
+	hostEngine := newTestNeutronEngine(t, testTemplate("embedded", "low", "embedded", ""))
+	cmd := New(hostEngine, nil)
+	dir := t.TempDir()
+	writeNeutronCoverageFixture(t, filepath.Join(dir, "templates"))
+	runLocal := func(args []string) (string, string, error) {
+		rt := coretool.NewLocalRuntime("neutron", args, "", "", nil, cmd.localResourceHandler(), nil, nil)
+		var out, errBuf bytes.Buffer
+		_, err := runNeutron(t.Context(), args, dir, "", nil, &out, &errBuf, nil, nil, nil, rt, nil)
+		return out.String(), errBuf.String(), err
+	}
+
+	// 1. Local -t run: JSON stdout parses, coverage reaches local stderr.
+	stdout, stderr, err := runLocal([]string{"-t", "templates", "-i", srv.URL, "-j"})
+	if err != nil {
+		t.Fatalf("local -t templates failed: stdout=%q stderr=%q err=%v", stdout, stderr, err)
+	}
+	records := decodeNeutronJSONLines(t, "local stdout", stdout)
+	if len(records) != 1 || records[0]["template_id"] != "fixture-http" || records[0]["matched"] != true {
+		t.Fatalf("local stdout records = %#v, want one matched fixture-http record", records)
+	}
+	if strings.Contains(stdout, "template coverage") || strings.Contains(stdout, "embedded") {
+		t.Fatalf("local stdout polluted: %q", stdout)
+	}
+	if !strings.Contains(stderr, "template coverage: parsed=2 compiled=1 dropped=1") {
+		t.Fatalf("local stderr missing coverage notice: %q", stderr)
+	}
+
+	// 2. Local --template-list: coverage stays out of the list and on stderr.
+	stdout, stderr, err = runLocal([]string{"-t", "templates", "--template-list"})
+	if err != nil {
+		t.Fatalf("local --template-list failed: stderr=%q err=%v", stderr, err)
+	}
+	if !strings.Contains(stdout, "fixture-http") || strings.Contains(stdout, "fixture-javascript") || strings.Contains(stdout, "template coverage") {
+		t.Fatalf("local template list = %q, want only compiled templates", stdout)
+	}
+	if !strings.Contains(stderr, "template coverage: parsed=2 compiled=1 dropped=1") {
+		t.Fatalf("local template-list stderr missing coverage notice: %q", stderr)
+	}
+
+	// 3. Local --restrict-templates alone selects nothing instead of falling
+	// back to built-in templates.
+	_, _, err = runLocal([]string{"--template-list", "--restrict-templates"})
+	if err == nil || !strings.Contains(err.Error(), "no templates selected") {
+		t.Fatalf("local --restrict-templates without -t err = %v, want no templates selected", err)
+	}
+}
+
+func TestNeutronTemplateObserverAndTraceAllCoverEveryExecutedTemplate(t *testing.T) {
+	srv := httptest.NewServer(nethttp.HandlerFunc(func(w nethttp.ResponseWriter, _ *nethttp.Request) {
+		w.WriteHeader(nethttp.StatusForbidden)
+		_, _ = w.Write([]byte("guard-denied"))
+	}))
+	defer srv.Close()
+
+	engine := newTestNeutronEngine(t,
+		testTemplate("observer-a", "low", "probe"),
+		testTemplate("observer-b", "low", "probe"),
+	)
+
+	for _, concurrency := range []string{"1", "2"} {
+		t.Run("concurrency="+concurrency, func(t *testing.T) {
+			var mu sync.Mutex
+			observed := make(map[string]struct {
+				matched bool
+				err     error
+				target  string
+			})
+			ctx := scanengine.WithNeutronTemplateObserver(t.Context(), func(_ context.Context, target string, tmpl *templates.Template, matched bool, execErr error) {
+				mu.Lock()
+				defer mu.Unlock()
+				observed[tmpl.Id] = struct {
+					matched bool
+					err     error
+					target  string
+				}{matched: matched, err: execErr, target: target}
+			})
+			cmd := New(engine, nil)
+			var stdout, stderr bytes.Buffer
+			if _, err := cmd.Run(ctx, &coretool.Execution{
+				Args:   []string{"-i", srv.URL, "--id", "observer-a,observer-b", "-j", "--all", "-c", concurrency},
+				Stdout: &stdout,
+				Stderr: &stderr,
+			}); err != nil {
+				t.Fatalf("neutron observer run failed: %v (stderr=%q)", err, stderr.String())
+			}
+
+			mu.Lock()
+			defer mu.Unlock()
+			if len(observed) != 2 {
+				t.Fatalf("observer calls = %#v, want both templates", observed)
+			}
+			for _, id := range []string{"observer-a", "observer-b"} {
+				got, ok := observed[id]
+				if !ok {
+					t.Fatalf("observer missed %s: %#v", id, observed)
+				}
+				if got.matched || got.err != nil || got.target != srv.URL {
+					t.Fatalf("observer[%s] = %+v, want unmatched probe at %s without error", id, got, srv.URL)
+				}
+			}
+
+			records := decodeNeutronJSONLines(t, "observer stdout", stdout.String())
+			if len(records) != 2 {
+				t.Fatalf("records = %#v, want two records", records)
+			}
+			for _, record := range records {
+				if record["matched"] != false {
+					t.Fatalf("record = %#v, want unmatched", record)
+				}
+				if !strings.Contains(fmt.Sprint(record["request"]), "GET ") || !strings.Contains(fmt.Sprint(record["response"]), "403 Forbidden") {
+					t.Fatalf("TraceAll exchange missing from record: %#v", record)
+				}
+			}
+		})
 	}
 }

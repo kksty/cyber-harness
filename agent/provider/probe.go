@@ -134,10 +134,8 @@ func TestLLM(ctx context.Context, req *types.LLMProbeRequest, storedAPIKey strin
 		return result, nil
 	}
 
-	// A gateway may route the requested alias to another model. On a
-	// successful check only the response identifies what actually answered.
-	result.Model = resp.Model
 	result.Ok = true
 	result.Reply = strings.TrimSpace(MessageText(resp.Choices[0].Message))
+	result.ServedModel = strings.TrimSpace(resp.Model)
 	return result, nil
 }

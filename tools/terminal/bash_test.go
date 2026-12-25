@@ -22,10 +22,8 @@ import (
 	"github.com/chainreactors/utils/proc"
 )
 
-// A control plane's per-turn tool environment must reach the shell the model
-// actually runs in — the embedded interpreter, not a real bash — and must not
-// survive into a later turn. This is the path that failed when the session init
-// was delivered only through BASH_ENV, which the interpreter never sources.
+// A control plane's per-turn tool environment must reach the native shell the
+// model actually runs in and must not survive into a later turn.
 func TestExecuteCarriesPerTurnToolEnvIntoTheInterpreter(t *testing.T) {
 	tool := NewBashTool(t.TempDir(), 10, nil)
 	defer tool.Close()
@@ -51,6 +49,51 @@ func TestExecuteCarriesPerTurnToolEnvIntoTheInterpreter(t *testing.T) {
 	}
 	if got := coretool.ResultText(res); strings.Contains(got, "tok-abc") || strings.Contains(got, "127.0.0.1:1234") {
 		t.Fatalf("per-turn tool environment leaked into a later turn: %q", got)
+	}
+}
+
+func TestConcurrentInvocationsKeepPerTurnToolEnvAndIdentity(t *testing.T) {
+	tool := NewBashTool(t.TempDir(), 15, nil)
+	defer tool.Close()
+
+	const invocations = 6
+	var wg sync.WaitGroup
+	errs := make(chan error, invocations)
+	for i := 0; i < invocations; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			session := fmt.Sprintf("session-%d", i)
+			ctx := operation.ContextWithInvocation(context.Background(), operation.Invocation{
+				SessionID: session, TurnID: fmt.Sprintf("turn-%d", i), CallID: fmt.Sprintf("call-%d", i),
+			})
+			ctx = operation.ContextWithToolEnv(ctx, []string{
+				fmt.Sprintf("SAKER_TURN=turn-%d", i),
+				fmt.Sprintf("SAKER_AUTH=Bearer token-%d", i),
+			})
+			args, err := json.Marshal(map[string]any{
+				"command": `sleep 0.3; printf '%s|%s|%s|%s|%s' "$SAKER_TURN" "$SAKER_AUTH" "$CYBER_INVOCATION_SESSION" "$CYBER_INVOCATION_TURN" "$CYBER_INVOCATION_CALL"`,
+			})
+			if err != nil {
+				errs <- err
+				return
+			}
+			res, err := tool.Execute(ctx, string(args))
+			if err != nil {
+				errs <- err
+				return
+			}
+			want := fmt.Sprintf("turn-%d|Bearer token-%d|session-%d|turn-%d|call-%d", i, i, i, i, i)
+			if got := coretool.ResultText(res); got != want {
+				errs <- fmt.Errorf("invocation %d got %q, want %q", i, got, want)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Error(err)
 	}
 }
 

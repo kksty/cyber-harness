@@ -120,7 +120,11 @@ func (s *Stream) Recv() (*aop.Envelope, error) {
 	_, data, err := s.conn.ReadMessage()
 	if err != nil {
 		var peerClose *websocket.CloseError
-		if errors.As(err, &peerClose) {
+		// gorilla reports a socket that ended without a close frame as
+		// CloseError{Code: CloseAbnormalClosure}. That is a broken link, not a
+		// peer-initiated close handshake, so it must not suppress our own
+		// close frame. Only a real close frame carries a code other than 1006.
+		if errors.As(err, &peerClose) && peerClose.Code != websocket.CloseAbnormalClosure {
 			s.markPeerClose()
 		} else {
 			s.markFailure(CloseReadFailed)

@@ -177,3 +177,58 @@ func TestBoolFlagEnabledWithHandlesMultiLetterSingleDashFlags(t *testing.T) {
 		}
 	}
 }
+
+func TestDevicePathsRouteToStreamsAndNullWithoutWorkDirFiles(t *testing.T) {
+	dir := t.TempDir()
+	if got := ResolvePath("/dev/null", dir); got != os.DevNull {
+		t.Fatalf("ResolvePath(/dev/null) = %q, want %q", got, os.DevNull)
+	}
+
+	var stdout, stderr bytes.Buffer
+	w, err := OpenOutput(t.Context(), "/dev/stdout", false, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("OpenOutput(/dev/stdout): %v", err)
+	}
+	if _, err := io.WriteString(w, "to-stdout"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	w, err = OpenOutput(t.Context(), "/dev/stderr", false, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("OpenOutput(/dev/stderr): %v", err)
+	}
+	if _, err := io.WriteString(w, "to-stderr"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stdout.String() != "to-stdout" || stderr.String() != "to-stderr" {
+		t.Fatalf("stream routing = stdout %q, stderr %q", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	w, err = OpenOutput(t.Context(), ResolvePath("/dev/null", dir), false, &stdout, &stderr)
+	if err != nil {
+		t.Fatalf("OpenOutput(/dev/null): %v", err)
+	}
+	if _, err := io.WriteString(w, "discard"); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if stdout.Len() != 0 || stderr.Len() != 0 {
+		t.Fatalf("null output leaked to streams: stdout %q, stderr %q", stdout.String(), stderr.String())
+	}
+	if data, err := ReadInputBytes(t.Context(), "/dev/null", nil); err != nil || len(data) != 0 {
+		t.Fatalf("ReadInputBytes(/dev/null) = %q, %v", data, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 0 {
+		t.Fatalf("device paths created workDir entries: %v, %v", entries, err)
+	}
+}

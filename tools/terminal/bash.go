@@ -492,7 +492,8 @@ func (t *BashTool) start(ctx context.Context, command string, options Options) (
 	if bridgeErr != nil {
 		return nil, bridgeErr
 	}
-	env := coretool.MergeEnv(os.Environ(), t.runEnv(options.Env))
+	env := coretool.MergeEnv(os.Environ(), t.runEnv(mergeToolEnv(operation.ToolEnvFromContext(ctx),
+		invocationToolEnv(operation.InvocationFromContext(ctx), options.Env))))
 	shell := t.Shell()
 
 	if options.interactive && len(options.argv) > 0 && !t.isBridgeCommandForShell(options.argv[0], shell) && !isShellBuiltin(shell, options.argv[0]) {
@@ -567,6 +568,48 @@ func bindBridgeEnv(ctx context.Context, bridge *CommandBridge, execution *coreto
 	ctxID := bridge.RegisterContext(ctx, execution)
 	execution.Env = bridge.Env(execution.Env, ctxID)
 	return ctxID
+}
+
+const (
+	InvocationEnvSession = "CYBER_INVOCATION_SESSION"
+	InvocationEnvTurn    = "CYBER_INVOCATION_TURN"
+	InvocationEnvCall    = "CYBER_INVOCATION_CALL"
+)
+
+func invocationToolEnv(inv operation.Invocation, overrides map[string]string) map[string]string {
+	if inv.SessionID == "" && inv.TurnID == "" && inv.CallID == "" {
+		return overrides
+	}
+	merged := make(map[string]string, len(overrides)+3)
+	if inv.SessionID != "" {
+		merged[InvocationEnvSession] = inv.SessionID
+	}
+	if inv.TurnID != "" {
+		merged[InvocationEnvTurn] = inv.TurnID
+	}
+	if inv.CallID != "" {
+		merged[InvocationEnvCall] = inv.CallID
+	}
+	for key, value := range overrides {
+		merged[key] = value
+	}
+	return merged
+}
+
+func mergeToolEnv(turnEnv []string, overrides map[string]string) map[string]string {
+	if len(turnEnv) == 0 {
+		return overrides
+	}
+	merged := make(map[string]string, len(turnEnv)+len(overrides))
+	for _, item := range turnEnv {
+		if key, value, ok := strings.Cut(item, "="); ok && key != "" {
+			merged[key] = value
+		}
+	}
+	for key, value := range overrides {
+		merged[key] = value
+	}
+	return merged
 }
 
 // resolveBinaryInEnv resolves a bare executable name against env's PATH (ignoring

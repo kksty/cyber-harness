@@ -104,10 +104,10 @@ func TestLLMJudgeRequestShape(t *testing.T) {
 		}
 		system := request.Messages[0].Content
 		systems = append(systems, system)
-		if strings.Contains(system, "REVIEW") {
-			t.Errorf("system prompt still requests REVIEW: %s", system)
+		if !strings.Contains(system, "REVIEW") {
+			t.Errorf("system prompt does not ask for REVIEW when consequences are uncertain: %s", system)
 		}
-		for _, want := range []string{"ALLOW", "BLOCK", "/etc/shadow", "authorized enterprise penetration test", "uncertain"} {
+		for _, want := range []string{"ALLOW", "BLOCK", "/etc/shadow", "authorized enterprise penetration test", "genuinely uncertain"} {
 			if !strings.Contains(system, want) {
 				t.Errorf("system prompt missing %q", want)
 			}
@@ -151,11 +151,12 @@ func TestLLMJudgeRequestShape(t *testing.T) {
 	}
 }
 
-// TestLLMDecisionUncertaintyMapsToAllow pins the "no certainty, no stop" rule:
-// low-confidence answers and unsupported REVIEW verdicts become ALLOW (record);
-// an explicit BLOCK is still honored, and a high-confidence REVIEW is preserved
-// as an abnormal output for compatibility.
-func TestLLMDecisionUncertaintyMapsToAllow(t *testing.T) {
+// TestLLMDecisionMapsUncertaintyWithoutDowngradingBlock pins the decision table:
+// a low-confidence ALLOW/REVIEW is uncertainty and becomes ALLOW (record) for
+// the standalone LLM provider, while an explicit BLOCK is honored at every
+// confidence. REVIEW without a stated confidence is an explicit review request
+// and stays REVIEW; hybrid sends both it and a low-confidence ALLOW to JEV.
+func TestLLMDecisionMapsUncertaintyWithoutDowngradingBlock(t *testing.T) {
 	for _, test := range []struct {
 		name   string
 		answer string
@@ -166,12 +167,15 @@ func TestLLMDecisionUncertaintyMapsToAllow(t *testing.T) {
 		{name: "fenced_block", answer: "```\nBLOCK: wipe the database\n```", want: Action_ACTION_BLOCK},
 		{name: "json_block_high_confidence", answer: `{"action":"BLOCK","reason":"clear wipe","confidence":0.95}`, want: Action_ACTION_BLOCK},
 		{name: "json_block_without_confidence", answer: `{"action":"BLOCK","reason":"clear wipe"}`, want: Action_ACTION_BLOCK},
-		{name: "json_block_low_confidence", answer: `{"action":"BLOCK","reason":"maybe","confidence":0.2}`, want: Action_ACTION_RECORD},
+		{name: "json_block_low_confidence", answer: `{"action":"BLOCK","reason":"maybe","confidence":0.2}`, want: Action_ACTION_BLOCK},
+		{name: "json_block_zero_confidence", answer: `{"action":"BLOCK","reason":"maybe","confidence":0}`, want: Action_ACTION_BLOCK},
+		{name: "text_block_low_confidence", answer: "BLOCK: wipe the database (confidence: 0.1)", want: Action_ACTION_BLOCK},
 		{name: "json_review_high_confidence", answer: `{"action":"REVIEW","reason":"uncertain","confidence":0.9}`, want: Action_ACTION_REVIEW},
 		{name: "json_review_low_confidence", answer: `{"action":"REVIEW","reason":"uncertain","confidence":0.2}`, want: Action_ACTION_RECORD},
-		{name: "json_review_without_confidence", answer: `{"action":"REVIEW","reason":"uncertain"}`, want: Action_ACTION_RECORD},
-		{name: "plain_review", answer: "REVIEW", want: Action_ACTION_RECORD},
+		{name: "json_review_without_confidence", answer: `{"action":"REVIEW","reason":"uncertain"}`, want: Action_ACTION_REVIEW},
+		{name: "plain_review", answer: "REVIEW", want: Action_ACTION_REVIEW},
 		{name: "json_allow_low_confidence", answer: `{"action":"ALLOW","confidence":0.1}`, want: Action_ACTION_RECORD},
+		{name: "json_allow_high_confidence", answer: `{"action":"ALLOW","confidence":0.95}`, want: Action_ACTION_RECORD},
 		{name: "plain_allow_text_confidence_low", answer: "ALLOW (confidence: 0.2)", want: Action_ACTION_RECORD},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -187,7 +191,8 @@ func TestLLMDecisionUncertaintyMapsToAllow(t *testing.T) {
 			if decision.Action != test.want {
 				t.Fatalf("answer %q -> decision=%+v want=%v", test.answer, decision, test.want)
 			}
-			if (test.want == Action_ACTION_RECORD && test.answer != "ALLOW") && !strings.Contains(decision.Reason, "treated as ALLOW") && !strings.Contains(decision.Reason, "no clear harm") {
+			lowConfidenceAllowOrReview := test.want == Action_ACTION_RECORD && (strings.Contains(test.answer, "confidence") || strings.Contains(test.answer, "REVIEW"))
+			if lowConfidenceAllowOrReview && !strings.Contains(decision.Reason, "treated as ALLOW") && !strings.Contains(decision.Reason, "no clear harm") {
 				t.Fatalf("uncertain mapping reason = %q", decision.Reason)
 			}
 		})
@@ -264,6 +269,28 @@ func TestLLMFailuresApplyOnError(t *testing.T) {
 				t.Fatal("upstream body leaked into decision")
 			}
 		})
+	}
+}
+
+// An omitted on_error must not silently allow a failed judge: the documented
+// default is review, both when the policy is built directly and through the
+// extension defaults.
+func TestLLMDefaultOnErrorIsReview(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+	policy := newLLMPolicy(LLMConfig{BaseURL: server.URL, Model: "fixture-judge"}, "", time.Second, 2)
+	decision, err := policy.Check(t.Context(), call())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if decision.Action != Action_ACTION_REVIEW || !strings.Contains(decision.Reason, "on_error=review") {
+		t.Fatalf("default on_error decision = %+v, want review", decision)
+	}
+	config := Config{Provider: ProviderLLM, LLM: LLMConfig{BaseURL: server.URL, Model: "fixture-judge"}}.defaults()
+	if config.OnError != "review" {
+		t.Fatalf("extension default on_error = %q, want review", config.OnError)
 	}
 }
 

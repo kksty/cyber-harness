@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"hash/fnv"
 	"strings"
 
 	"github.com/chainreactors/cyber/agent"
@@ -68,24 +67,26 @@ func RunWithEval(ctx context.Context, a *agent.Agent, cfg EvalLoopConfig, opts .
 		cfg.Budget.Ceiling = defaultRoundCeiling
 	}
 	var (
-		totalUsage *aop.TokenUsage
-		totalTurns int
+		totalUsage    *aop.TokenUsage
+		missingUsages uint64
+		totalTurns    int
 	)
 	accumulate := func(u *aop.TokenUsage) {
 		if u == nil {
+			missingUsages++
 			return
 		}
-		if totalUsage == nil {
-			totalUsage = &aop.TokenUsage{Detail: map[string]uint64{}}
-		}
-		totalUsage.InputTokens += u.InputTokens
-		totalUsage.OutputTokens += u.OutputTokens
-		totalUsage.TotalTokens += u.TotalTokens
-		totalUsage.Detail["cache_read"] += u.Detail["cache_read"]
-		totalUsage.Detail["cache_write"] += u.Detail["cache_write"]
+		totalUsage = agent.MergeTokenUsage(totalUsage, u)
 	}
 	finish := func(result *agent.Result) *agent.Result {
 		if result != nil {
+			// A missing usage report is unknown, not zero: only when some real
+			// counters exist do we annotate the total with how many calls failed
+			// to report. When nothing reported usage, TotalUsage stays nil.
+			if totalUsage != nil && missingUsages > 0 {
+				totalUsage = ensureUsage(totalUsage)
+				totalUsage.Detail["usage_missing"] += missingUsages
+			}
 			result.TotalUsage = totalUsage
 			result.Turns = totalTurns
 		}
@@ -102,6 +103,10 @@ func RunWithEval(ctx context.Context, a *agent.Agent, cfg EvalLoopConfig, opts .
 	// model table's guess (unknown model names fell back to 128000 while the
 	// session ran with a 1000000 window).
 	cfg.Evaluator.UseContextWindow(a.ContextWindow())
+	// The evaluator is one more request on the same model connection: adopt the
+	// agent's per-response output cap as the ceiling for its derived verdict
+	// budgets unless the evaluator was configured with its own cap.
+	cfg.Evaluator.UseMaxTokens(a.ConfigSnapshot().MaxTokens)
 	var (
 		lastVerdict *Verdict
 		history     []Round
@@ -144,21 +149,11 @@ func RunWithEval(ctx context.Context, a *agent.Agent, cfg EvalLoopConfig, opts .
 		// to this run's usage even when the judgement failed. Without this the
 		// cost we report for every evaluated turn is systematically low.
 		//
-		// A nil usage is not zero usage: the endpoint can answer without one. That
-		// case is recorded rather than hidden, because "the fix never ran" and
-		// "the fix ran but there was nothing to count" look identical in the turn
-		// total otherwise. The routed model goes along as a hash: detail is
-		// numeric, and the name is what explains a missing usage field.
-		if model := cfg.Evaluator.LastModel(); model != "" {
-			totalUsage = ensureUsage(totalUsage)
-			totalUsage.Detail["eval_model_hash"] = fnv64a(model)
-		}
-		if evalUsage == nil {
-			totalUsage = ensureUsage(totalUsage)
-			totalUsage.Detail["usage_missing"]++
-		} else {
-			accumulate(evalUsage)
-		}
+		// The same merge sink handles executor and evaluator usage so additive
+		// counters (cache, reasoning, requests, provider-specific details) are
+		// kept and scalar context_window is never summed. A nil usage is counted
+		// as missing, never as zero tokens.
+		accumulate(evalUsage)
 
 		if evalErr != nil {
 			evalErrors++
@@ -243,12 +238,4 @@ func ensureUsage(u *aop.TokenUsage) *aop.TokenUsage {
 		u.Detail = map[string]uint64{}
 	}
 	return u
-}
-
-// fnv64a fingerprints a model name for the usage detail, which only carries
-// numbers. The same hash over the candidate names decodes it again.
-func fnv64a(s string) uint64 {
-	h := fnv.New64a()
-	_, _ = h.Write([]byte(s))
-	return h.Sum64()
 }

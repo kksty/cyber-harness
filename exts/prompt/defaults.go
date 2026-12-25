@@ -90,7 +90,7 @@ func RenderEnvironment(_ context.Context, input agentprompt.Context) (string, er
 		out.WriteString(input.Agent.Arch)
 	}
 	if !input.Agent.Now.IsZero() {
-		out.WriteString("\nCurrent Time: ")
+		out.WriteString("\nSession Started: ")
 		out.WriteString(input.Agent.Now.Format("2006-01-02T15:04:05Z07:00"))
 	}
 	if input.Agent.Hostname != "" {
@@ -194,6 +194,9 @@ Use this exact format:
 
 ## Goal
 [What the user is trying to accomplish.]
+
+## Constraints
+[Rules, constraints and acceptance criteria the user stated, quoted verbatim; "none stated" if there are none.]
 
 ## Progress
 ### Done

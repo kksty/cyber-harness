@@ -290,11 +290,11 @@ func requestWithRetry(ctx context.Context, cfg Config, em *aopEmitter, messages 
 			total.Detail["usage_missing"]++
 			return
 		}
-		total.InputTokens += usage.InputTokens
-		total.OutputTokens += usage.OutputTokens
-		total.TotalTokens += usage.TotalTokens
-		for key, value := range usage.Detail {
-			total.Detail[key] += value
+		MergeTokenUsage(total, usage)
+		// The resolved window is authoritative for this session; a provider
+		// detail must not replace it.
+		if cfg.ContextWindow > 0 {
+			total.Detail["context_window"] = uint64(cfg.ContextWindow)
 		}
 		// Billing includes failed attempts; context size describes only the last.
 		total.Detail["context_tokens"] = uint64(provider.UsageTotalTokens(usage))

@@ -213,7 +213,7 @@ func runProton(
 ) error {
 	args := toolargs.NormalizeFlags(rawArgs, protonKnownFlags, protonFlagAliases, protonValueFlags)
 	var flags protonFlags
-	parser := goflags.NewParser(&flags, goflags.Default&^goflags.PrintErrors)
+	parser := toolargs.NewGoFlagsParser("proton", &flags)
 	remaining, err := parser.ParseArgs(args)
 	if err != nil {
 		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {

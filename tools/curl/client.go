@@ -367,6 +367,11 @@ func formatCurlOutputError(op, name string, err error) error {
 
 func (c *Command) buildClient(ctx context.Context, workDir, proxyURL, caPath string, req *Request) (*http.Client, error) {
 	tlsConfig := &tls.Config{MinVersion: tls.VersionTLS12}
+	if req.TLSMinVersion != 0 {
+		// --tlsv1[.0-.3] selects a handshake floor; the zero value keeps the
+		// client's TLS 1.2 default.
+		tlsConfig.MinVersion = req.TLSMinVersion
+	}
 	switch {
 	case req.Insecure:
 		tlsConfig.InsecureSkipVerify = true
@@ -655,6 +660,9 @@ func outputWriter(ctx context.Context, req *Request, workDir string, stdout, std
 		return stdout, func() error { return nil }, true, nil
 	}
 	path := toolargs.ResolvePath(req.Output, workDir)
+	if err := createOutputParentDir(path); err != nil {
+		return nil, nil, false, formatCurlOutputError("create", req.Output, err)
+	}
 	w, err := toolargs.OpenOutput(ctx, path, false, stdout, stderr)
 	if err != nil {
 		return nil, nil, false, formatCurlOutputError("create", req.Output, err)
@@ -668,6 +676,20 @@ func outputWriter(ctx context.Context, req *Request, workDir string, stdout, std
 		}
 	}
 	return w, w.Close, persistent, nil
+}
+
+// createOutputParentDir creates missing parent directories for a curl output
+// file. Streams, descriptors, FIFOs and the null device are handled by
+// OpenOutput and must not be treated as filesystem directories.
+func createOutputParentDir(path string) error {
+	if path == "" || path == "-" || path == os.DevNull || toolargs.IsStreamInputPath(path, false) {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	if dir == "" || dir == "." {
+		return nil
+	}
+	return os.MkdirAll(dir, 0o755)
 }
 
 type capturingTransport struct {
@@ -740,6 +762,9 @@ func (t *asciiTrace) ensureOpen(ctx context.Context, appendMode bool) error {
 		return nil
 	}
 	resolved := toolargs.ResolvePath(t.path, t.workDir)
+	if err := createOutputParentDir(resolved); err != nil {
+		return formatCurlOutputError("create trace-ascii", t.path, err)
+	}
 	w, err := toolargs.OpenOutput(ctx, resolved, appendMode, t.stdout, t.stderr)
 	if err != nil {
 		return formatCurlOutputError("create trace-ascii", t.path, err)
@@ -939,6 +964,9 @@ func dumpResponseHeaders(ctx context.Context, req *Request, responses []http.Res
 		return nil
 	}
 	path := toolargs.ResolvePath(req.DumpHeader, workDir)
+	if err := createOutputParentDir(path); err != nil {
+		return formatCurlOutputError("create dump-header", req.DumpHeader, err)
+	}
 	w, err := toolargs.OpenOutput(ctx, path, appendHeaders, stdout, stderr)
 	if err != nil {
 		return formatCurlOutputError("create dump-header", req.DumpHeader, err)
@@ -966,6 +994,9 @@ func persistResponseCookies(ctx context.Context, client *http.Client, req *Reque
 	}
 	defer cookieCancel()
 	targetPath := toolargs.ResolvePath(req.CookieJar, workDir)
+	if err := createOutputParentDir(targetPath); err != nil {
+		return formatCurlOutputError("create cookie jar", req.CookieJar, err)
+	}
 	if err := writeCookieJar(cookieCtx, client.Jar, resp.Request.URL, targetPath, stdout, stderr); err != nil {
 		return formatCurlOutputError("write cookie jar", req.CookieJar, err)
 	}

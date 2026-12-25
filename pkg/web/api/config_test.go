@@ -378,21 +378,22 @@ func TestTestLLMSuccess(t *testing.T) {
 	}
 }
 
-// The configured name may be a gateway alias. Echoing it as a response
-// reported a model even when the upstream supplied no identity at all.
-func TestTestLLMReturnsOnlyResponseModel(t *testing.T) {
-	for _, model := range []string{"served-model", ""} {
+// The configured name may be a gateway alias. The result keeps the requested
+// model and reports the served identity separately; an empty response model
+// never erases the configured one.
+func TestTestLLMKeepsRequestedModelAndReportsServedModel(t *testing.T) {
+	for _, served := range []string{"served-model", ""} {
 		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			_ = json.NewEncoder(w).Encode(map[string]any{
-				"model": model, "choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": "ok"}}},
+				"model": served, "choices": []any{map[string]any{"message": map[string]string{"role": "assistant", "content": "ok"}}},
 			})
 		}))
 		defer srv.Close()
 		res, err := newConfig(&fakeConfigStore{}).TestLLM(t.Context(), &types.LLMProbeRequest{
 			Provider: "openai", BaseUrl: srv.URL + "/v1", ApiKey: "fixture", Model: "alias",
 		})
-		if err != nil || !res.GetOk() || res.GetModel() != model {
-			t.Fatalf("want response model %q, got %v, %v", model, res, err)
+		if err != nil || !res.GetOk() || res.GetModel() != "alias" || res.GetServedModel() != served {
+			t.Fatalf("want requested alias and served %q, got %v, %v", served, res, err)
 		}
 	}
 }

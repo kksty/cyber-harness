@@ -204,12 +204,14 @@ func TestFileBackedStoreKeepsMessagesAcrossRestart(t *testing.T) {
 	}
 	t.Fatalf("message lost across restart: %#v", history)
 }
+
 // One write path serves `ioa send` and the console bridge. A protocol body that
-// does not match its skill schema (checkpoint requires `id`) used to reach the
-// store: the next consumer saw a malformed checkpoint instead of a refused
-// write. Validation reads the same embedded `ioa://skills/<name>/schema.json`
-// the client documents; plain collaboration text without a content type stays
-// untouched.
+// does not match its skill schema (checkpoint requires `id`, team requires
+// `team`/`text`, handoff/swarm must be objects) used to reach the store: the
+// next consumer saw a malformed protocol message instead of a refused write.
+// Validation reads the same embedded `ioa://skills/<name>/schema.json` the
+// client documents; plain collaboration text without a content type stays
+// untouched. A rejected write must leave no row in the store.
 func TestMessageWriteValidatesTheProtocolSchemaAtTheServer(t *testing.T) {
 	resource := New(Config{AccessKey: "schema-key"})
 	if err := resource.Start(t.Context()); err != nil {
@@ -230,20 +232,126 @@ func TestMessageWriteValidatesTheProtocolSchemaAtTheServer(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	invalid := map[string]any{"title": "checkpoint without the required id"}
-	if _, err := client.Send(t.Context(), space.ID, protocols.SendMessage{ContentType: "checkpoint", Content: invalid}); err == nil {
-		t.Fatal("malformed checkpoint was stored: want a 422 from the write path")
-	} else if !strings.Contains(err.Error(), "checkpoint") {
-		t.Fatalf("refusal does not name the protocol: %v", err)
+	for _, test := range []struct {
+		name        string
+		contentType string
+		content     map[string]any
+	}{
+		{name: "checkpoint_without_required_id", contentType: "checkpoint", content: map[string]any{"title": "checkpoint without the required id"}},
+		{name: "handoff_with_non_string_title", contentType: "handoff", content: map[string]any{"title": 42}},
+		{name: "team_without_required_text", contentType: "team", content: map[string]any{"team": "red"}},
+		{name: "swarm_without_required_content", contentType: "swarm", content: map[string]any{"targets": []string{"10.0.0.1"}}},
+	} {
+		t.Run("rejects_"+test.name, func(t *testing.T) {
+			_, err := client.Send(t.Context(), space.ID, protocols.SendMessage{ContentType: test.contentType, Content: test.content})
+			if err == nil {
+				t.Fatalf("malformed %s was accepted", test.contentType)
+			}
+			var protocolErr *protocols.Error
+			if !errors.As(err, &protocolErr) || protocolErr.Status != http.StatusUnprocessableEntity {
+				t.Fatalf("malformed %s error = %v, want a 422 protocol error", test.contentType, err)
+			}
+			if !strings.Contains(err.Error(), test.contentType) {
+				t.Fatalf("refusal does not name the protocol: %v", err)
+			}
+		})
+	}
+	history, err := client.ReadPublic(t.Context(), space.ID, protocols.ReadOptions{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 0 {
+		t.Fatalf("rejected writes were stored: %#v", history)
 	}
 
-	valid := map[string]any{"id": "cp-1", "title": "review this"}
-	if _, err := client.Send(t.Context(), space.ID, protocols.SendMessage{ContentType: "checkpoint", Content: valid}); err != nil {
-		t.Fatalf("valid checkpoint was refused: %v", err)
+	for _, test := range []struct {
+		name        string
+		contentType string
+		content     map[string]any
+	}{
+		{name: "checkpoint", contentType: "checkpoint", content: map[string]any{"id": "cp-1", "title": "review this"}},
+		{name: "handoff", contentType: "handoff", content: map[string]any{"title": "delegated", "message": "context"}},
+		{name: "team", contentType: "team", content: map[string]any{"team": "red", "text": "hello"}},
+		{name: "swarm", contentType: "swarm", content: map[string]any{"content": "work on this"}},
+	} {
+		t.Run("accepts_valid_"+test.name, func(t *testing.T) {
+			if _, err := client.Send(t.Context(), space.ID, protocols.SendMessage{ContentType: test.contentType, Content: test.content}); err != nil {
+				t.Fatalf("valid %s was refused: %v", test.contentType, err)
+			}
+		})
 	}
 
 	// No content type: ordinary collaboration text, not a protocol message.
 	if _, err := client.Send(t.Context(), space.ID, protocols.SendMessage{Content: map[string]any{"text": "plain note"}}); err != nil {
 		t.Fatalf("plain message was refused: %v", err)
+	}
+	// A content type with no embedded schema stays ordinary text as well.
+	if _, err := client.Send(t.Context(), space.ID, protocols.SendMessage{ContentType: "review-note", Content: map[string]any{"anything": true}}); err != nil {
+		t.Fatalf("message without an embedded schema was refused: %v", err)
+	}
+	history, err = client.ReadPublic(t.Context(), space.ID, protocols.ReadOptions{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 6 {
+		t.Fatalf("stored messages = %d, want the four valid protocol messages and two plain notes: %#v", len(history), history)
+	}
+}
+
+// A schema that exists but cannot be compiled is a server fault, not "no
+// schema". It must refuse the write (500) instead of letting the malformed
+// body through. Only a genuinely missing embedded schema is pass-through.
+func TestSchemaCompileFailureFailsClosed(t *testing.T) {
+	original := readIOSchema
+	readIOSchema = func(name string) (map[string]any, error) {
+		if name == "broken-protocol" {
+			return map[string]any{"type": "not-a-valid-json-schema-type"}, nil
+		}
+		return original(name)
+	}
+	t.Cleanup(func() { readIOSchema = original })
+
+	if schema, err := compiledIOSchema("checkpoint"); err != nil || schema == nil {
+		t.Fatalf("embedded checkpoint schema = %v, %v; want compiled schema", schema, err)
+	}
+	if schema, err := compiledIOSchema("no-such-embedded-schema"); err != nil || schema != nil {
+		t.Fatalf("missing schema = %v, %v; want nil, nil (ordinary text)", schema, err)
+	}
+	if schema, err := compiledIOSchema("broken-protocol"); err == nil || schema != nil {
+		t.Fatalf("broken schema = %v, %v; want a compile error", schema, err)
+	}
+
+	resource := New(Config{AccessKey: "schemap-fail-key"})
+	if err := resource.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resource.Close(context.Background()) }()
+	server := httptest.NewServer(resource.Server.Handler())
+	defer server.Close()
+	client, err := ioaclient.NewClient(strings.Replace(server.URL, "http://", "http://schemap-fail-key@", 1), "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := client.EnsureRegistered(t.Context(), "sender", "", nil); err != nil {
+		t.Fatal(err)
+	}
+	space, err := client.Space(t.Context(), "schema-failure", "schema-failure")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := client.Send(t.Context(), space.ID, protocols.SendMessage{ContentType: "broken-protocol", Content: map[string]any{"id": "x"}}); err == nil {
+		t.Fatal("a write whose schema failed to compile was accepted")
+	} else {
+		var protocolErr *protocols.Error
+		if !errors.As(err, &protocolErr) || protocolErr.Status != http.StatusInternalServerError {
+			t.Fatalf("schema compile failure error = %v, want a 500 protocol error", err)
+		}
+	}
+	history, err := client.ReadPublic(t.Context(), space.ID, protocols.ReadOptions{All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(history) != 0 {
+		t.Fatalf("write with an uncompilable schema was stored: %#v", history)
 	}
 }

@@ -1,27 +1,11 @@
-//go:build windows
-
 package terminal
 
 import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"testing"
 )
 
-func TestMain(m *testing.M) {
-	ensurePOSIXOnPath()
-	os.Exit(m.Run())
-}
-
-// ensurePOSIXOnPath mirrors what the harness host does for an agent shell: the
-// shell is an embedded POSIX interpreter, so external commands (cat, wc, sleep,
-// …) resolve from PATH, and Git for Windows ships them under usr\bin. Saker's
-// host prepends that directory before starting the shell; this test binary runs
-// the same interpreter directly, so without the same fix every test that pipes
-// through cat/wc or blocks on sleep fails with "executable file not found in
-// %PATH%" on a machine whose PATH lacks coreutils. A machine without Git (or
-// MSYS2) keeps those tests skipped rather than failed.
 func ensurePOSIXOnPath() {
 	if lookPOSIX("cat", "wc", "sleep") {
 		return
@@ -52,9 +36,6 @@ func dirHasTools(dir string, names ...string) bool {
 	return true
 }
 
-// posixCandidateDirs lists the common Git for Windows/MSYS2 install locations.
-// The git-on-PATH sibling comes first because it follows the operator's own
-// install (portable Git, scoop, chocolatey) instead of assuming Program Files.
 func posixCandidateDirs() []string {
 	var dirs []string
 	if git, err := exec.LookPath("git"); err == nil {

@@ -3,6 +3,7 @@ package toolargs
 import (
 	"bytes"
 	"reflect"
+	"runtime"
 
 	goflags "github.com/jessevdk/go-flags"
 )
@@ -11,6 +12,10 @@ import (
 // short ("-x") and long ("--name") flags that consume a separate argument value.
 func GoFlagsValueFlags(data any) map[string]bool {
 	parser := goflags.NewParser(data, goflags.None)
+	return goFlagsValueFlags(parser)
+}
+
+func goFlagsValueFlags(parser *goflags.Parser) map[string]bool {
 	out := make(map[string]bool)
 	walkGoFlagsOptions(parser.Groups(), func(opt *goflags.Option) {
 		if isGoFlagsBoolType(opt.Field().Type) {
@@ -23,6 +28,43 @@ func GoFlagsValueFlags(data any) map[string]bool {
 			out["--"+opt.LongName] = true
 		}
 	})
+	return out
+}
+
+// GoFlagsParser is a go-flags parser whose ParseArgs shields POSIX device paths
+// used as flag values from Windows-style slash option detection.
+type GoFlagsParser struct {
+	*goflags.Parser
+}
+
+// ParseArgs parses args after attaching slash-prefixed values to their value-
+// taking flags on Windows. go-flags treats every token starting with '/' as an
+// option there, which would otherwise reject values such as /dev/stderr or
+// /dev/fd/N before the tool can interpret them. Attached values keep their
+// exact spelling for both short and long options.
+func (p *GoFlagsParser) ParseArgs(args []string) ([]string, error) {
+	return p.Parser.ParseArgs(shieldWindowsPathValues(p.Parser, args))
+}
+
+func shieldWindowsPathValues(parser *goflags.Parser, args []string) []string {
+	if runtime.GOOS != "windows" || len(args) == 0 {
+		return args
+	}
+	valueFlags := goFlagsValueFlags(parser)
+	out := make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if valueFlags[arg] && i+1 < len(args) && len(args[i+1]) > 1 && args[i+1][0] == '/' {
+			out = append(out, arg+"="+args[i+1])
+			i++
+			continue
+		}
+		out = append(out, arg)
+	}
 	return out
 }
 
@@ -74,11 +116,11 @@ func isGoFlagsBoolType(tp reflect.Type) bool {
 // NewGoFlagsParser returns the parser shared by a scanner's runtime argument
 // handling and generated help. Keeping both paths on the same options struct
 // prevents the CLI documentation from drifting away from accepted flags.
-func NewGoFlagsParser(name string, data any) *goflags.Parser {
+func NewGoFlagsParser(name string, data any) *GoFlagsParser {
 	parser := goflags.NewParser(data, goflags.Default&^goflags.PrintErrors)
 	parser.Name = name
 	parser.Usage = "[OPTIONS]"
-	return parser
+	return &GoFlagsParser{Parser: parser}
 }
 
 // GoFlagsHelp renders help directly from go-flags struct tags.

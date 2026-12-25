@@ -214,6 +214,68 @@ func TestStreamCloseReasonFollowsTheFirstFailure(t *testing.T) {
 	}
 }
 
+// A socket that ends without a close frame is not a peer-initiated close
+// handshake. gorilla wraps that EOF as CloseError{Code: 1006}; treating it as a
+// peer close suppressed the close frame this side still owes the peer and
+// misattributed a broken link to a deliberate shutdown.
+func TestStreamAbruptEOFWithoutCloseFrameIsNotPeerClose(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		// Drop the TCP connection without sending a WebSocket close frame.
+		_ = conn.UnderlyingConn().Close()
+	}))
+	defer server.Close()
+
+	stream, err := New(t.Context(), dialTestWebSocket(t, server.URL), Options{Encoding: Binary, WriteTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	if _, err := stream.Recv(); err == nil {
+		t.Fatal("Recv() succeeded after the peer dropped the connection")
+	} else {
+		var closeErr *websocket.CloseError
+		if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseAbnormalClosure {
+			t.Fatalf("Recv() error = %v, want gorilla's 1006 abnormal closure", err)
+		}
+	}
+	reason, send := stream.closePlan()
+	if !send || reason != CloseReadFailed {
+		t.Fatalf("close plan = %v/%v, want a read-failure close frame after an abrupt EOF", reason, send)
+	}
+}
+
+// A genuine close frame (any status other than 1006) remains a peer-initiated
+// close and gets no second frame from this side.
+func TestStreamPeerCloseFrameIsFinal(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, err := testUpgrader.Upgrade(w, r, nil)
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		_ = conn.WriteControl(websocket.CloseMessage, websocket.FormatCloseMessage(websocket.CloseNormalClosure, "bye"), time.Now().Add(time.Second))
+	}))
+	defer server.Close()
+
+	stream, err := New(t.Context(), dialTestWebSocket(t, server.URL), Options{Encoding: Binary, WriteTimeout: time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer stream.Close()
+	_, err = stream.Recv()
+	var closeErr *websocket.CloseError
+	if !errors.As(err, &closeErr) || closeErr.Code != websocket.CloseNormalClosure {
+		t.Fatalf("Recv() error = %v, want the peer's normal close frame", err)
+	}
+	if _, send := stream.closePlan(); send {
+		t.Fatal("a peer-initiated close must not be answered with our own frame")
+	}
+}
+
 func TestStreamReadDeadlineRenewsOnEveryMessage(t *testing.T) {
 	stop := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

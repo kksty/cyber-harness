@@ -6,7 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
+	"log/slog"
 	"slices"
 	"strings"
 	"sync"
@@ -117,7 +117,11 @@ func (c *rootCommand) Run(ctx context.Context, execution *coretool.Execution) (_
 	case "space":
 		return nil, c.runSpace(ctx, execution, args[1:])
 	case "send":
-		if os.Getenv(disableSendEnv) == "1" || slices.Contains(operation.ToolEnvFromContext(ctx), disableSendEnv+"=1") {
+		// Only the host's per-turn ToolEnv may restrict direct sending. A
+		// process-wide environment variable is inherited from wherever the
+		// binary happened to start, not an operator decision for this session.
+		if slices.Contains(operation.ToolEnvFromContext(ctx), disableSendEnv+"=1") {
+			slog.Warn("ioa direct send disabled for this invocation", "env", disableSendEnv, "session_id", operation.InvocationFromContext(ctx).SessionID)
 			return nil, errors.New("direct IOA sending is disabled for this session")
 		}
 		return nil, c.dispatchCLI(ctx, execution, args)

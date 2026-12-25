@@ -611,6 +611,67 @@ func TestProtonStdinRequiresContent(t *testing.T) {
 	}
 }
 
+// POSIX device paths are flag values, not options; on Windows go-flags treats
+// every "/..." token as an option prefix unless the value is attached.
+func TestProtonDevicePathFlagValuesParse(t *testing.T) {
+	dir := t.TempDir()
+	sampleFile := writeFile(t, dir, "sample.txt", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n")
+	cmd := protoncmd.NewCommand(dir, resources.Config, nil, "", nil)
+
+	var stdout, stderr bytes.Buffer
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", sampleFile, "-j", "-o", "/dev/stderr", "--no-stats"},
+		Dir:    dir,
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("proton -o /dev/stderr failed: %v", err)
+	}
+	if !strings.Contains(stderr.String(), "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("proton -o /dev/stderr did not route findings to stderr: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+
+	stdout.Reset()
+	stderr.Reset()
+	if _, err := cmd.Run(t.Context(), &coretool.Execution{
+		Args:   []string{"-i", "/dev/stdin", "-j"},
+		Dir:    dir,
+		Stdin:  strings.NewReader("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"),
+		Stdout: &stdout,
+		Stderr: &stderr,
+	}); err != nil {
+		t.Fatalf("proton -i /dev/stdin failed: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "AKIAIOSFODNN7EXAMPLE") {
+		t.Fatalf("proton -i /dev/stdin did not scan stdin: stdout=%q stderr=%q", stdout.String(), stderr.String())
+	}
+}
+
+func TestProtonResolvesRelativeInputsAgainstExecutionDir(t *testing.T) {
+	workDir := t.TempDir()
+	execDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(execDir, "sample.txt"), []byte("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(execDir, "paths.txt"), []byte("sample.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := protoncmd.NewCommand(workDir, resources.Config, nil, "", nil)
+	for _, args := range [][]string{
+		{"-i", "sample.txt", "-j"},
+		{"-l", "paths.txt", "-j"},
+	} {
+		var stdout bytes.Buffer
+		if _, err := cmd.Run(t.Context(), &coretool.Execution{Args: args, Dir: execDir, Stdout: &stdout, Stderr: io.Discard}); err != nil {
+			t.Fatalf("proton %v in execution.Dir failed: %v", args, err)
+		}
+		if !strings.Contains(stdout.String(), "AKIAIOSFODNN7EXAMPLE") {
+			t.Fatalf("proton %v did not scan execution.Dir input: %q", args, stdout.String())
+		}
+	}
+}
+
 func TestProtonCategoriesAllCommaAndRepeated(t *testing.T) {
 	dir := t.TempDir()
 	sampleFile := writeFile(t, dir, "sample.txt", "AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE\nGITHUB_TOKEN=ghp_ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghij\n")

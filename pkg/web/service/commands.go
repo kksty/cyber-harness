@@ -294,28 +294,44 @@ func (s *Service) ExecuteSessionCommand(sessionID, line string) (string, error) 
 // a command caller has no web session stream to observe, and a rotating command
 // (/resume, /compact) names its continuation only in that result.
 func (s *Service) ExecuteSessionCommandResult(ctx context.Context, sessionID, line string) (*types.CommandResult, error) {
+	taskID, resultCh, err := s.startSessionCommandResult(ctx, sessionID, line)
+	if err != nil {
+		return nil, err
+	}
+	defer s.finishSessionTask(taskID)
+	return s.waitSessionCommandResult(ctx, sessionID, taskID, resultCh)
+}
+
+// startSessionCommandResult validates the session and dispatches the command
+// once, returning the operation id and its pending result channel. The caller
+// owns finishSessionTask so a receipt client can observe the same operation id.
+func (s *Service) startSessionCommandResult(ctx context.Context, sessionID, line string) (string, <-chan proto.Message, error) {
 	line = strings.TrimSpace(line)
 	if line == "" {
-		return nil, fmt.Errorf("command line is required")
+		return "", nil, fmt.Errorf("command line is required")
 	}
 	session, err := s.store.GetSession(ctx, sessionID)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
-			return nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+			return "", nil, fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 		}
-		return nil, err
+		return "", nil, err
 	}
 	agent := s.sessionAgent(sessionID)
 	if agent == nil {
-		return nil, fmt.Errorf("agent is not connected")
+		return "", nil, fmt.Errorf("agent is not connected")
 	}
 	taskID := generateID()
 	s.registerSessionTask(taskID, sessionID)
-	defer s.finishSessionTask(taskID)
 	resultCh, err := s.agents.DispatchCommand(agent.NodeID(), taskID, &types.CommandRequest{SessionId: sessionID, Line: line}, sessionRecordWorkDir(session))
 	if err != nil {
-		return nil, err
+		s.finishSessionTask(taskID)
+		return "", nil, err
 	}
+	return taskID, resultCh, nil
+}
+
+func (s *Service) waitSessionCommandResult(ctx context.Context, sessionID, taskID string, resultCh <-chan proto.Message) (*types.CommandResult, error) {
 	select {
 	case res, ok := <-resultCh:
 		if !ok {
@@ -334,7 +350,9 @@ func (s *Service) ExecuteSessionCommandResult(ctx context.Context, sessionID, li
 		}
 		return nil, fmt.Errorf("agent returned no command result: %T", res)
 	case <-ctx.Done():
-		_ = s.agents.CancelTask(agent.NodeID(), taskID, sessionID)
+		if agent := s.sessionAgent(sessionID); agent != nil {
+			_ = s.agents.CancelTask(agent.NodeID(), taskID, sessionID)
+		}
 		return nil, ctx.Err()
 	}
 }

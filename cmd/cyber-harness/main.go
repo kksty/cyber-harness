@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -34,6 +35,7 @@ type options struct {
 	ScanTimeout     int    `long:"scan-timeout" default:"600" description:"Maximum scan runtime in seconds"`
 	Addr            string `long:"addr" default:"127.0.0.1:8080" description:"HTTP listen address"`
 	DB              string `long:"db" default:"cyber-harness.db" description:"SQLite database path"`
+	IOADB           string `long:"ioa-db" description:"SQLite database for the browser IOA store (default: derived from --db)"`
 	Token           string `long:"token" description:"Access key (auto-generated if empty)"`
 	cfg.LLMOptions  `group:"Shared model settings"`
 	cfg.MiscOptions `group:"Options"`
@@ -75,7 +77,7 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 		_, err := fmt.Fprintf(stdout, "cyber-harness v%s\n", cfg.Version)
 		return err
 	}
-	ioaStore := ioaDatabase(opts.DB)
+	ioaStore := ioaDatabase(opts.DB, opts.IOADB)
 	explicit := cfg.Option{LLMOptions: opts.LLMOptions, MiscOptions: opts.MiscOptions, Sections: codec.Sections}
 	cfg.CaptureExplicitFlags(&explicit, parser)
 	option := explicit
@@ -110,19 +112,63 @@ func run(ctx context.Context, args []string, stdout, stderr io.Writer) error {
 	})
 }
 
-// ioaDatabase places the browser IOA store next to the hub database. Messages,
-// spaces and per-recipient cursors must survive a hub restart: the in-memory
-// store loses them the moment the process exits, which turned every restart into
-// a silent message gap. A file-backed hub therefore keeps its IOA store in the
-// same directory; an explicitly in-memory hub keeps it in memory too.
-func ioaDatabase(db string) string {
-	db = strings.TrimSpace(db)
-	if db == "" || db == ":memory:" || strings.HasPrefix(db, "file::memory:") {
+// ioaDatabase resolves the browser IOA store database path. An explicit
+// --ioa-db wins. Otherwise a file-backed hub gets an IOA store next to its own
+// database: the default cyber-harness.db keeps the historical sibling name
+// ioa.db for install compatibility, while every other hub database gets its own
+// <stem>.ioa.db so two hubs in the same directory cannot share messages. A
+// file: DSN is reduced to its filesystem path before deriving the sibling; an
+// in-memory hub keeps its IOA store in memory too.
+func ioaDatabase(hubDB, explicit string) string {
+	if explicit = strings.TrimSpace(explicit); explicit != "" {
+		return explicit
+	}
+	path, memory := sqliteDatabasePath(hubDB)
+	if memory || path == "" {
 		return ""
 	}
-	dir := filepath.Dir(db)
-	if dir == "." {
-		return "ioa.db"
+	dir, base := filepath.Split(path)
+	if strings.EqualFold(base, "cyber-harness.db") {
+		return filepath.Join(dir, "ioa.db")
 	}
-	return filepath.Join(dir, "ioa.db")
+	stem := strings.TrimSuffix(base, filepath.Ext(base))
+	if stem == "" {
+		stem = base
+	}
+	return filepath.Join(dir, stem+".ioa.db")
+}
+
+// sqliteDatabasePath reduces a SQLite path or file: DSN to the local file path
+// used for sibling derivation. It reports memory=true for :memory: and the
+// file::memory:/mode=memory forms, which have no sibling file.
+func sqliteDatabasePath(dsn string) (path string, memory bool) {
+	dsn = strings.TrimSpace(dsn)
+	if dsn == "" || dsn == ":memory:" {
+		return "", true
+	}
+	if len(dsn) >= 5 && strings.EqualFold(dsn[:5], "file:") {
+		rest := dsn[5:]
+		query := ""
+		if index := strings.IndexAny(rest, "?#"); index >= 0 {
+			query = rest[index:]
+			rest = rest[:index]
+		}
+		rest = strings.TrimPrefix(rest, "//")
+		if rest == "" || strings.HasPrefix(rest, ":memory:") {
+			return "", true
+		}
+		if values, err := url.ParseQuery(strings.TrimPrefix(query, "?")); err == nil && strings.EqualFold(values.Get("mode"), "memory") {
+			return "", true
+		}
+		// file:///C:/data/hub.db (a drive letter after the URI slashes) becomes
+		// C:/data/hub.db before the platform separator conversion.
+		if len(rest) >= 3 && rest[0] == '/' && rest[2] == ':' {
+			rest = rest[1:]
+		}
+		if unescaped, err := url.PathUnescape(rest); err == nil {
+			rest = unescaped
+		}
+		return filepath.FromSlash(rest), false
+	}
+	return dsn, false
 }

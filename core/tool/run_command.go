@@ -35,7 +35,11 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 	if !parent.EnvComplete {
 		env = MergeEnv(os.Environ(), parent.Env)
 	}
-	path, err := interp.LookPathDir(parent.Dir, expand.ListEnviron(env...), name)
+	resolved := name
+	if mapped, ok := posixDrivePath(name); ok {
+		resolved = mapped
+	}
+	path, err := interp.LookPathDir(parent.Dir, expand.ListEnviron(env...), resolved)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, exec.ErrNotFound)
 	}
@@ -50,6 +54,18 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 		return nil, err
 	}
 	return nil, nil
+}
+
+func posixDrivePath(p string) (string, bool) {
+	if runtime.GOOS != "windows" || len(p) < 3 || p[0] != '/' || p[2] != '/' {
+		return "", false
+	}
+	drive := p[1]
+	if !(drive >= 'a' && drive <= 'z') && !(drive >= 'A' && drive <= 'Z') {
+		return "", false
+	}
+	rest := strings.ReplaceAll(p[3:], "/", `\`)
+	return strings.ToUpper(string(drive)) + `:\` + rest, true
 }
 
 // EnvKey normalizes an environment variable name for the host OS.
