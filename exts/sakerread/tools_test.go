@@ -302,7 +302,7 @@ var fullDescriptionBaseline = []struct {
 	{boardToolName, 1762, "467ba9b4f1f583de8cb48581f627fce070abba4daa675a61cc9eea487372b5be"},
 	{wakeToolName, 1270, "53363b89e5a16bcb04577da4d0710e0ecff71f054948a6910696be9841877c0b"},
 	{focusToolName, 2603, "552cb08720d5b754277957d8f566b79fc8874113d8c79975c2fee3a24bdaf41b"},
-	{factsToolName, 6799, "8a63a5c76b503de4e5f2ac2eaf19fb2019bbc10bedd7ddd3f1a6cd6841cbadf6"},
+	{factsToolName, 6861, "f8c101938dc02b9ec984415be7d3c0484d24187b47886669d6b814a18d521941"},
 	{changesToolName, 1431, "664d71033697097253b1191b8218b41d87df6978d7ebf9d2bfbd5d9f6af7ce21"},
 	{readinessToolName, 2211, "d84d669a7403e42a156af7629fda176a4fe37b97297b2856130fd72417fdd1f7"},
 	{playbooksToolName, 3352, "1f4c581b7a20e39f4828b241835580fcc3f9829a2c9c7f8fd1745b410966dfda"},
@@ -315,7 +315,7 @@ var fullDescriptionBaseline = []struct {
 // snapshot. Update together with the layered snapshot after an intentional
 // contract change.
 const (
-	layeredResidentDescriptionTotal = 9948
+	layeredResidentDescriptionTotal = 10007
 	layeredHelpDescriptionBytes     = 385
 )
 
@@ -896,6 +896,8 @@ func TestInvalidArgumentsAreRejectedBeforeRunningTheCLI(t *testing.T) {
 		{"premises_query is not a tool argument", focusToolName, `{"premises_query":"/api/graph?root=intent:in_1"}`, "未知参数"},
 		{"unknown board field", boardToolName, `{"verbose":true}`, "未知参数"},
 		{"ids wrong type", factsToolName, `{"ids":"f_1,f_2"}`, "参数 JSON 无效"},
+		{"empty ids array", factsToolName, `{"ids":[]}`, "ids 不能为空数组"},
+		{"empty ids array does not become a list", factsToolName, `{"ids":[],"q":"x"}`, "ids 不能为空数组"},
 		{"negative limit", focusToolName, `{"limit":-1}`, "limit 必须是非负整数"},
 		{"invalid layer", focusToolName, `{"layer":"warmx"}`, "layer 只能是 hot/warm/cold/focus"},
 		{"empty ids element", factsToolName, `{"ids":["f_1",""]}`, "ids[1] 不能为空"},
