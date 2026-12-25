@@ -1,9 +1,9 @@
 package proton
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"io/fs"
@@ -143,27 +143,90 @@ type protonFlags struct {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("proton", &err)
-	args := c.ResolvePaths(ctx, execution, protonFileFlags)
+	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("proton") {
+		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+			Command:      "proton",
+			Args:         execution.Args,
+			ExcludePaths: c.excludePaths,
+			Resource:     protonResourceHandler(c.resourceProvider),
+			OnArtifact:   c.LocalArtifactHandler(),
+		})
+	}
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	return nil, runProton(ctx, execution.Args, workDir, execution.Stdin, execution.Stdout, execution.Stderr, c.resourceProvider, c.excludePaths, c.Logger, func(target string, f *file.Finding) {
+		c.EmitArtifactCtx(ctx, "proton", toolpb.ArtifactKindVuln, target, f)
+	})
+}
+
+// RunLocal executes proton natively inside the shim OS subprocess with native
+// stdin/stdout/stderr, CWD, and host-served rule resources + artifact forwarding.
+func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
+	workDir, _ := os.Getwd()
+	logger := telemetry.NopLogger()
+	if DebugFlagEnabled(rt.Args) {
+		logger = telemetry.NewLogger(telemetry.LogConfig{Debug: true, Output: os.Stderr})
+	}
+	provider := func(name string) []byte {
+		data, err := rt.Resource(ctx, name)
+		if err != nil {
+			return nil
+		}
+		return data
+	}
+	return runProton(ctx, rt.Args, workDir, os.Stdin, os.Stdout, os.Stderr, provider, rt.ExcludePaths, logger, func(target string, f *file.Finding) {
+		toolargs.EmitLocalArtifact(rt, "proton", toolpb.ArtifactKindVuln, target, f)
+	})
+}
+
+func protonResourceHandler(provider func(string) []byte) func(context.Context, string) ([]byte, error) {
+	return func(_ context.Context, name string) ([]byte, error) {
+		if provider == nil {
+			return nil, coretool.ErrLocalResourceNotFound
+		}
+		data := provider(name)
+		if len(data) == 0 {
+			return nil, coretool.ErrLocalResourceNotFound
+		}
+		return data, nil
+	}
+}
+
+func isCharDevice(r io.Reader) bool {
+	f, ok := r.(*os.File)
+	if !ok {
+		return false
+	}
+	info, err := f.Stat()
+	return err == nil && info.Mode()&os.ModeCharDevice != 0
+}
+
+func runProton(
+	ctx context.Context,
+	rawArgs []string,
+	workDir string,
+	rawStdin io.Reader,
+	stdout, stderr io.Writer,
+	resourceProvider func(string) []byte,
+	excludePaths []string,
+	logger telemetry.Logger,
+	onArtifact func(target string, f *file.Finding),
+) error {
+	args := toolargs.NormalizeFlags(rawArgs, protonKnownFlags, protonFlagAliases, protonValueFlags)
 	var flags protonFlags
 	parser := goflags.NewParser(&flags, goflags.Default&^goflags.PrintErrors)
-	remaining, err := parser.ParseArgs(toolargs.NormalizeFlags(args, protonKnownFlags, map[string]string{
-		"-etags": "-exclude-tags",
-		"-eid":   "-exclude-id",
-		"-es":    "-exclude-severity",
-		"-tl":    "-template-list",
-	}))
+	remaining, err := parser.ParseArgs(args)
 	if err != nil {
 		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {
-			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
-			return nil, nil
+			fmt.Fprint(stdout, (&Command{}).Usage()+"\n")
+			return nil
 		}
-		return nil, fmt.Errorf("proton: %w", err)
+		return fmt.Errorf("proton: %w", err)
 	}
 
-	if flags.Debug {
-		restoreDebug := telemetry.ActivateDebug(c.Logger)
+	if flags.Debug && logger != nil {
+		restoreDebug := telemetry.ActivateDebug(logger)
 		defer restoreDebug()
-		c.Logger.Debugf("proton debug enabled")
+		logger.Debugf("proton debug enabled")
 	}
 	if flags.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -171,73 +234,138 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		defer cancel()
 	}
 
+	flags.Input = toolargs.ResolvePath(flags.Input, workDir)
+	flags.ListFile = toolargs.ResolvePath(flags.ListFile, workDir)
+	flags.OutputFile = toolargs.ResolvePath(flags.OutputFile, workDir)
+	if err := toolargs.ValidateOutputPath(ctx, flags.OutputFile); err != nil {
+		return fmt.Errorf("proton: %w", err)
+	}
+
+	implicitStdinAllowed := rawStdin != nil && !isCharDevice(rawStdin)
+	stdin := toolargs.CacheStdin(rawStdin)
+	var tempFiles []string
+	defer func() {
+		for _, p := range tempFiles {
+			_ = os.Remove(p)
+		}
+	}()
+	templatePaths := make([]string, 0, len(flags.Templates))
+	for _, tp := range flags.Templates {
+		tp = toolargs.ResolvePath(tp, workDir)
+		if toolargs.IsStreamInputPath(tp, true) {
+			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, tp, stdin)
+			if matErr != nil {
+				if ctx.Err() != nil {
+					return ctx.Err()
+				}
+				return fmt.Errorf("proton: template %s: %w", tp, matErr)
+			}
+			tempFiles = append(tempFiles, tmpPath)
+			tp = tmpPath
+		} else if _, statErr := os.Stat(tp); errors.Is(statErr, fs.ErrNotExist) {
+			return fmt.Errorf("proton: template path %s does not exist (-t expects a rule file or directory)", tp)
+		}
+		templatePaths = append(templatePaths, tp)
+	}
+	categories := expandProtonCategories(flags.Categories)
+
 	// --- Build engine via SDK (template loading + filtering) ---
 	cfg := sdkproton.NewConfig().
 		WithTextOnly(!flags.Bin).
-		WithCategories(flags.Categories...).
-		WithTemplatePaths(flags.Templates...).
+		WithCategories(categories...).
+		WithTemplatePaths(templatePaths...).
 		WithTags(flags.Tags...).
 		WithExcludeTags(flags.ExcludeTags...).
 		WithIDs(flags.TemplateIDs...).
 		WithExcludeIDs(flags.ExcludeIDs...)
 
-	if c.resourceProvider != nil {
-		cfg.WithResourceProvider(c.resourceProvider)
+	if resourceProvider != nil {
+		cfg.WithResourceProvider(resourceProvider)
 	}
 
 	if len(flags.Expressions) > 0 {
 		rule, exprErr := buildExpressionRule(flags.Expressions, flags.ExtFilter, !flags.Bin)
 		if exprErr != nil {
-			return nil, fmt.Errorf("proton: %w", exprErr)
+			return fmt.Errorf("proton: %w", exprErr)
 		}
 		cfg.WithRules(rule)
 	}
 
 	engine, engineErr := sdkproton.NewEngine(cfg)
 	if engineErr != nil {
-		return nil, fmt.Errorf("proton: %w", engineErr)
+		return fmt.Errorf("proton: %w", engineErr)
 	}
 	scanner := engine.Scanner()
 	if scanner == nil || len(scanner.Groups) == 0 {
-		return nil, fmt.Errorf("proton: no rules loaded (check -c, -t, or -e flags)")
+		return fmt.Errorf("proton: no rules loaded (builtin categories: keys, spray, all; check -c, -t, or -e flags)")
 	}
 
 	// --- Template list mode ---
 	if flags.TemplateList {
-		return nil, c.renderTemplateList(execution.Stdout, scanner, flags.JSON)
+		return renderProtonTemplateList(stdout, scanner, flags.JSON)
 	}
 
 	// --- Resolve inputs ---
-	inputs, err := readInputs(flags.Input, flags.ListFile, remaining)
+	inputs, err := readInputs(ctx, flags.Input, flags.ListFile, remaining, stdin, workDir)
 	if err != nil {
-		return nil, fmt.Errorf("proton: %w", err)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		return fmt.Errorf("proton: %w", err)
 	}
-	if len(inputs) == 0 && execution.Stdin != nil {
-		stdinFile, stdinErr := os.CreateTemp("", "cyber-proton-stdin-*")
+	if len(inputs) == 0 && flags.ListFile == "" && implicitStdinAllowed {
+		stdinPath, stdinBytes, stdinErr := toolargs.MaterializeInputFile(ctx, "-", stdin)
 		if stdinErr != nil {
-			return nil, fmt.Errorf("proton: create stdin file: %w", stdinErr)
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("proton: read stdin: %w", stdinErr)
 		}
-		stdinPath := stdinFile.Name()
-		defer os.Remove(stdinPath)
-		stdinBytes, stdinErr := io.Copy(stdinFile, execution.Stdin)
-		if stdinErr != nil {
-			stdinFile.Close()
-			return nil, fmt.Errorf("proton: read stdin: %w", stdinErr)
-		}
-		if stdinErr = stdinFile.Close(); stdinErr != nil {
-			return nil, fmt.Errorf("proton: close stdin file: %w", stdinErr)
-		}
-		// A foreground shell supplies EOF even when no input was provided.
-		// That is missing input, not a successfully scanned empty target.
+		tempFiles = append(tempFiles, stdinPath)
 		if stdinBytes > 0 {
 			inputs = append(inputs, stdinPath)
 		}
 	}
+	if len(inputs) == 0 && flags.ListFile != "" && toolargs.IsStreamInputPath(flags.ListFile, true) {
+		return nil
+	}
 	if len(inputs) == 0 && len(flags.Expressions) == 0 {
-		return nil, fmt.Errorf("proton: target required (-i <path>, -l <file>, -e <regex>, or pipe: <cmd> | proton)")
+		return fmt.Errorf("proton: target required (-i <path>, -l <file>, -e <regex>, or pipe: <cmd> | proton)")
+	}
+	if len(inputs) == 0 && flags.ListFile != "" {
+		return nil
 	}
 	if len(inputs) == 0 {
-		inputs = []string{"."}
+		if workDir != "" {
+			inputs = []string{workDir}
+		} else {
+			inputs = []string{"."}
+		}
+	}
+
+	// Materialize explicit stream inputs (-i -, -i /dev/stdin, -i <(cmd), etc.)
+	// once into seekable temp files so every scanner group reads the full input.
+	var stdinMaterialized string
+	for i, input := range inputs {
+		if !toolargs.IsStreamInputPath(input, true) {
+			continue
+		}
+		if toolargs.IsStdinPath(input) && stdinMaterialized != "" {
+			inputs[i] = stdinMaterialized
+			continue
+		}
+		tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, input, stdin)
+		if matErr != nil {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			return fmt.Errorf("proton: input %s: %w", input, matErr)
+		}
+		tempFiles = append(tempFiles, tmpPath)
+		if toolargs.IsStdinPath(input) {
+			stdinMaterialized = tmpPath
+		}
+		inputs[i] = tmpPath
 	}
 
 	// --- Scan ---
@@ -245,16 +373,26 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 	var seen sync.Map
 	var findingCount, extractCount int64
 
-	var fileOut *os.File
-	if flags.OutputFile != "" {
-		f, fErr := os.Create(flags.OutputFile)
+	var fileOut io.WriteCloser
+	if flags.OutputFile != "" && flags.OutputFile != "-" && !toolargs.IsStdoutPath(flags.OutputFile) {
+		f, fErr := toolargs.OpenOutput(ctx, flags.OutputFile, false, stdout, stderr)
 		if fErr != nil {
-			return nil, fmt.Errorf("proton: %w", fErr)
+			return fmt.Errorf("proton: %w", fErr)
 		}
-		defer f.Close()
 		fileOut = f
 	}
+	closeFileOut := func() error {
+		if fileOut == nil {
+			return nil
+		}
+		f := fileOut
+		fileOut = nil
+		return f.Close()
+	}
+	defer func() { _ = closeFileOut() }()
 
+	var outMu sync.Mutex
+	var fileOutErr error
 	callback := func(uf file.Finding) {
 		if !sevFilter.allow(uf.Severity) {
 			return
@@ -267,33 +405,49 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		if uf.Class == "extract" {
 			atomic.AddInt64(&extractCount, 1)
 		}
-		c.EmitArtifactCtx(ctx, "proton", toolpb.ArtifactKindVuln, uf.FilePath, &uf)
-		writeFinding(execution.Stdout, uf, flags.JSON, inputs[0])
-		if fileOut != nil {
-			writeFinding(fileOut, uf, flags.JSON, inputs[0])
+		if onArtifact != nil {
+			onArtifact(uf.FilePath, &uf)
 		}
+		outMu.Lock()
+		_ = writeFinding(stdout, uf, flags.JSON, inputs[0])
+		if fileOut != nil && fileOutErr == nil {
+			if werr := writeFinding(fileOut, uf, flags.JSON, inputs[0]); werr != nil {
+				fileOutErr = werr
+			}
+		}
+		outMu.Unlock()
 	}
 
-	c.Logger.Infof("proton action=scanning targets=%d rules=%d", len(inputs), scanner.Stats.Rules)
+	if logger != nil {
+		logger.Infof("proton action=scanning targets=%d rules=%d", len(inputs), scanner.Stats.Rules)
+	}
 
 	for _, input := range inputs {
-		if excludedPath(input, c.excludePaths) {
+		if excludedPath(input, excludePaths) {
 			continue
 		}
 		if err := ctx.Err(); err != nil {
-			return nil, err
+			return err
 		}
 		info, statErr := os.Stat(input)
 		if statErr != nil {
-			return nil, fmt.Errorf("proton: input %s: %w", input, statErr)
+			return fmt.Errorf("proton: input %s: %w", input, statErr)
 		}
 		if info.IsDir() {
-			if err := walkAndScan(ctx, execution.Stderr, scanner, input, callback, c.excludePaths...); err != nil {
-				return nil, err
+			if err := walkAndScan(ctx, stderr, scanner, input, callback, excludePaths...); err != nil {
+				return err
 			}
 		} else {
 			scanSingleFile(scanner, input, callback)
 		}
+	}
+
+	closeErr := closeFileOut()
+	if fileOutErr != nil {
+		return fmt.Errorf("proton: write output %s: %w", flags.OutputFile, fileOutErr)
+	}
+	if closeErr != nil {
+		return fmt.Errorf("proton: close output %s: %w", flags.OutputFile, closeErr)
 	}
 
 	// --- Summary ---
@@ -304,18 +458,18 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		ruleCount := scanner.Stats.Rules
 		ec := atomic.LoadInt64(&extractCount)
 		if count > 0 {
-			fmt.Fprintf(execution.Stdout, "\n[proton] %d findings (extract: %d, match: %d) | %d rules | %d files\n",
+			fmt.Fprintf(stdout, "\n[proton] %d findings (extract: %d, match: %d) | %d rules | %d files\n",
 				count, ec, count-ec, ruleCount, fileCount)
 		} else {
-			fmt.Fprintf(execution.Stdout, "[proton] no findings | %d rules | %d files\n", ruleCount, fileCount)
+			fmt.Fprintf(stdout, "[proton] no findings | %d rules | %d files\n", ruleCount, fileCount)
 		}
 	}
-	return nil, nil
+	return nil
 }
 
 // --- template list ---
 
-func (c *Command) renderTemplateList(writer io.Writer, scanner *file.Scanner, jsonOutput bool) error {
+func renderProtonTemplateList(writer io.Writer, scanner *file.Scanner, jsonOutput bool) error {
 	var sb strings.Builder
 	count := 0
 	for _, group := range scanner.Groups {
@@ -353,7 +507,7 @@ func (c *Command) renderTemplateList(writer io.Writer, scanner *file.Scanner, js
 
 // --- path resolution (same pattern as neutron) ---
 
-func readInputs(input, listFile string, remaining []string) ([]string, error) {
+func readInputs(ctx context.Context, input, listFile string, remaining []string, stdin io.Reader, workDir string) ([]string, error) {
 	var out []string
 	if input != "" {
 		out = append(out, input)
@@ -361,34 +515,29 @@ func readInputs(input, listFile string, remaining []string) ([]string, error) {
 	for _, r := range remaining {
 		r = strings.TrimSpace(r)
 		if r != "" {
-			out = append(out, r)
+			out = append(out, toolargs.ResolvePath(r, workDir))
 		}
 	}
 	if listFile == "" {
 		return out, nil
 	}
-	f, err := os.Open(listFile)
+	lines, err := toolargs.ReadTargetLines(ctx, listFile, stdin)
 	if err != nil {
-		return nil, fmt.Errorf("open target list: %w", err)
+		return nil, err
 	}
-	defer f.Close()
-	sc := bufio.NewScanner(f)
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
-		}
-		out = append(out, line)
+	for _, line := range lines {
+		out = append(out, toolargs.ResolvePath(line, workDir))
 	}
-	return out, sc.Err()
+	return out, nil
 }
 
-var protonFileFlags = map[string]bool{
-	"-i": true, "--input": true,
-	"-l": true, "--list": true,
-	"-o": true, "--output": true,
-	"-t": true, "--templates": true,
+// DebugFlagEnabled reports whether args enables proton's --debug flag.
+func DebugFlagEnabled(args []string) bool {
+	normalized := toolargs.NormalizeFlags(args, protonKnownFlags, protonFlagAliases, protonValueFlags)
+	return toolargs.BoolFlagEnabledWith(normalized, map[string]bool{"--debug": true}, protonValueFlags)
 }
+
+var protonValueFlags = toolargs.GoFlagsValueFlags(&protonFlags{})
 
 // --- output ---
 
@@ -408,7 +557,7 @@ type jsonFinding struct {
 	Events       any      `json:"events,omitempty"`
 }
 
-func writeFinding(w interface{ Write([]byte) (int, error) }, f file.Finding, jsonMode bool, baseDir string) {
+func writeFinding(w interface{ Write([]byte) (int, error) }, f file.Finding, jsonMode bool, baseDir string) error {
 	if jsonMode {
 		data, _ := json.Marshal(jsonFinding{
 			TemplateID:   f.TemplateID,
@@ -421,22 +570,29 @@ func writeFinding(w interface{ Write([]byte) (int, error) }, f file.Finding, jso
 			File:         f.FilePath,
 			Events:       f.Events,
 		})
-		fmt.Fprintln(w, string(data))
-		return
+		_, err := fmt.Fprintln(w, string(data))
+		return err
 	}
 	relPath := f.FilePath
 	if r, err := filepath.Rel(baseDir, f.FilePath); err == nil {
 		relPath = r
 	}
-	fmt.Fprintf(w, "[%s] [%s] [%s] [%s] %s\n", f.TemplateName, f.Severity, f.Class, f.TemplateID, relPath)
+	if _, err := fmt.Fprintf(w, "[%s] [%s] [%s] [%s] %s\n", f.TemplateName, f.Severity, f.Class, f.TemplateID, relPath); err != nil {
+		return err
+	}
 	for _, ev := range f.Events {
 		val := truncate(ev.Value, 200)
 		if ev.Name != "" {
-			fmt.Fprintf(w, "   [%s:%s] [L%d] %s\n", ev.Type, ev.Name, ev.Line, val)
+			if _, err := fmt.Fprintf(w, "   [%s:%s] [L%d] %s\n", ev.Type, ev.Name, ev.Line, val); err != nil {
+				return err
+			}
 		} else {
-			fmt.Fprintf(w, "   [%s] [L%d] %s\n", ev.Type, ev.Line, val)
+			if _, err := fmt.Fprintf(w, "   [%s] [L%d] %s\n", ev.Type, ev.Line, val); err != nil {
+				return err
+			}
 		}
 	}
+	return nil
 }
 
 func truncate(s string, max int) string {
@@ -573,6 +729,39 @@ func (f severityFilter) allow(sev string) bool {
 	return true
 }
 
+var protonBuiltinCategories = []string{"keys", "spray"}
+
+func expandProtonCategories(raw []string) []string {
+	if len(raw) == 0 {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(protonBuiltinCategories))
+	out := make([]string, 0, len(raw))
+	add := func(cat string) {
+		if _, dup := seen[cat]; dup {
+			return
+		}
+		seen[cat] = struct{}{}
+		out = append(out, cat)
+	}
+	for _, item := range raw {
+		for _, part := range strings.Split(item, ",") {
+			cat := strings.TrimSpace(strings.ToLower(part))
+			if cat == "" {
+				continue
+			}
+			if cat == "all" {
+				for _, builtin := range protonBuiltinCategories {
+					add(builtin)
+				}
+				continue
+			}
+			add(cat)
+		}
+	}
+	return out
+}
+
 func toSet(items []string) map[string]bool {
 	if len(items) == 0 {
 		return nil
@@ -622,6 +811,13 @@ func buildExpressionRule(expressions []string, extFilter string, textOnly bool) 
 		ID: "expression", Name: "Expression",
 		Severity: "info", Requests: []*file.Request{req},
 	}, nil
+}
+
+var protonFlagAliases = map[string]string{
+	"-etags": "-exclude-tags",
+	"-eid":   "-exclude-id",
+	"-es":    "-exclude-severity",
+	"-tl":    "-template-list",
 }
 
 var protonKnownFlags = map[string]struct{}{

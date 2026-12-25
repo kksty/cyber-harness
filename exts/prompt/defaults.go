@@ -90,10 +90,7 @@ func RenderEnvironment(_ context.Context, input agentprompt.Context) (string, er
 		out.WriteString(input.Agent.Arch)
 	}
 	if !input.Agent.Now.IsZero() {
-		// Session-stable, not wall-clock time: a system prompt rebuilt at every
-		// run must not differ byte-for-byte, or the provider's prefix cache misses
-		// on every wake. The current time belongs in the new user turn.
-		out.WriteString("\nSession Started: ")
+		out.WriteString("\nCurrent Time: ")
 		out.WriteString(input.Agent.Now.Format("2006-01-02T15:04:05Z07:00"))
 	}
 	if input.Agent.Hostname != "" {
@@ -105,9 +102,7 @@ func RenderEnvironment(_ context.Context, input agentprompt.Context) (string, er
 		out.WriteString(input.Agent.NodeName)
 	}
 	if input.Agent.Windows {
-		out.WriteString("\nShell: the bash tool runs an embedded POSIX interpreter, not Git bash and not cmd.exe; external programs it starts still run on this host. The working directory is a Windows path, so write file paths as C:\\… — a POSIX-looking absolute path such as /tmp/x is not absolute here; use a relative path or a Windows one. There is no /usr/bin and no POSIX tool directory.")
-	} else {
-		out.WriteString("\nShell: the bash tool runs an embedded POSIX interpreter, not a system bash; external programs it starts still run on this host, so they are reached through PATH (/usr/bin and friends) and the working directory is a POSIX absolute path.")
+		out.WriteString("\nShell: the bash tool runs the host's native shell (Git/MSYS bash if installed, otherwise pwsh or cmd; see the bash tool description for the active shell). Registered built-in commands are directly available on PATH and work in native pipelines, redirections, scripts, and subprocesses.")
 	}
 	return out.String(), nil
 }
@@ -199,9 +194,6 @@ Use this exact format:
 
 ## Goal
 [What the user is trying to accomplish.]
-
-## Constraints
-[Rules, constraints and acceptance criteria the user stated, quoted verbatim; "none stated" if there are none.]
 
 ## Progress
 ### Done

@@ -1,11 +1,10 @@
 package neutron
 
 import (
-	"bufio"
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -16,14 +15,19 @@ import (
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/core/truncate"
 	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/cyber/tools/toolargs"
+	neutronop "github.com/chainreactors/neutron/operators"
+	neutronhttp "github.com/chainreactors/neutron/protocols/http"
+	neutronnet "github.com/chainreactors/neutron/protocols/network"
+	neutronssl "github.com/chainreactors/neutron/protocols/ssl"
 	"github.com/chainreactors/neutron/templates"
 	sdkneutron "github.com/chainreactors/sdk/neutron"
 	"github.com/chainreactors/sdk/pkg/association"
-	"github.com/chainreactors/sdk/pkg/provider"
 	sdktypes "github.com/chainreactors/sdk/pkg/types"
 	goflags "github.com/jessevdk/go-flags"
+	"gopkg.in/yaml.v3"
 )
 
 type Command struct {
@@ -58,9 +62,14 @@ type neutronFlags struct {
 	MatchOnly         bool     `long:"match-only" description:"Only print matched templates"`
 	AllResults        bool     `long:"all" description:"Print both matched and unmatched templates"`
 	TemplateList      bool     `long:"template-list" description:"List selected templates and exit"`
-	RestrictTemplates bool     `long:"restrict-templates" description:"Run only the templates named by --templates (already implied when --templates is given); alone, with no --templates, it selects nothing"`
+	RestrictTemplates bool     `long:"restrict-templates" description:"Use only templates from --templates instead of merging with embedded templates"`
 	Debug             bool     `long:"debug" description:"Enable debug logging"`
 }
+
+const (
+	neutronMaxErrorSamples   = 3
+	neutronMaxErrorSampleLen = 160
+)
 
 type neutronSummary struct {
 	Targets   int
@@ -105,8 +114,7 @@ func (c *Command) Usage() string {
 func (c *Command) QuickReference() string {
 	return `### neutron — POC/vulnerability scanner (nuclei-style)
   -i, -u <target>  Target URL/host (repeatable, -l for list file)
-  -t <path>        Template file or directory; given ones replace the built-in set,
-                   omitted means the built-in set only
+  -t <path>        Extra template file or directory
   --finger <name>  Only run templates matching these fingerprints
   --tags <tags>    Filter templates by tag;  -s <sev>  Filter by severity
   --id <ids>       Run specific template IDs;  --template-list  List and exit
@@ -119,21 +127,255 @@ func (c *Command) QuickReference() string {
 
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("neutron", &err)
-	args := c.ResolvePaths(ctx, execution, neutronFileFlags)
+	if sess := coretool.LocalSessionFromContext(ctx); sess != nil && sess.Supports("neutron") {
+		egress := coretool.ResolveExecutionEgress(execution, c.Proxy)
+		return nil, sess.RunLocal(ctx, coretool.LocalSpec{
+			Command:    "neutron",
+			Args:       execution.Args,
+			ProxyURL:   egress.ProxyURL,
+			Resource:   c.localResourceHandler(),
+			OnArtifact: c.LocalArtifactHandler(),
+		})
+	}
+	workDir := c.ExecutionDir(ctx, execution.Dir)
+	proxyURL := coretool.ResolveExecutionEgress(execution, c.Proxy).ProxyURL
+	return runNeutron(ctx, execution.Args, workDir, proxyURL, execution.Stdin, execution.Stdout, execution.Stderr, c.Logger, c.engine, c.index, nil, func(target string, record *sdktypes.TemplateResult) {
+		c.EmitArtifactCtx(ctx, "neutron", toolpb.ArtifactKindVuln, target, record)
+	})
+}
+
+type neutronSelectReq struct {
+	Fingers           []string `json:"fingers,omitempty"`
+	Tags              []string `json:"tags,omitempty"`
+	ExcludeTags       []string `json:"exclude_tags,omitempty"`
+	Severities        []string `json:"severities,omitempty"`
+	ExcludeSeverities []string `json:"exclude_severities,omitempty"`
+	IDs               []string `json:"ids,omitempty"`
+	ExcludeIDs        []string `json:"exclude_ids,omitempty"`
+	MaxPerFinger      int      `json:"max_per_finger,omitempty"`
+	TemplateList      bool     `json:"template_list,omitempty"`
+}
+
+type neutronFingerIDsReq struct {
+	Fingers      []string `json:"fingers,omitempty"`
+	MaxPerFinger int      `json:"max_per_finger,omitempty"`
+}
+
+func (c *Command) localResourceHandler() func(context.Context, string) ([]byte, error) {
+	return func(_ context.Context, name string) ([]byte, error) {
+		if raw, ok := strings.CutPrefix(name, "select:"); ok {
+			if c.engine == nil {
+				return nil, fmt.Errorf("neutron: engine is not available")
+			}
+			var req neutronSelectReq
+			if err := json.Unmarshal([]byte(raw), &req); err != nil {
+				return nil, err
+			}
+			opts := options{
+				Fingers:           req.Fingers,
+				Tags:              req.Tags,
+				ExcludeTags:       req.ExcludeTags,
+				Severities:        req.Severities,
+				ExcludeSeverities: req.ExcludeSeverities,
+				IDs:               req.IDs,
+				ExcludeIDs:        req.ExcludeIDs,
+				MaxPerFinger:      req.MaxPerFinger,
+				TemplateList:      req.TemplateList,
+			}
+			selected, _ := selectNeutronTemplates(c.engine, c.index, opts)
+			if len(selected) == 0 {
+				return []byte("[]"), nil
+			}
+			sanitized := make([]*templates.Template, 0, len(selected))
+			for _, tmpl := range selected {
+				sanitized = append(sanitized, cloneTemplateForMarshal(tmpl))
+			}
+			return yaml.Marshal(sanitized)
+		}
+		if raw, ok := strings.CutPrefix(name, "finger_ids:"); ok {
+			var req neutronFingerIDsReq
+			if err := json.Unmarshal([]byte(raw), &req); err != nil {
+				return nil, err
+			}
+			idSet := scanengine.FingerAllowedIDs(c.index, req.Fingers, req.MaxPerFinger)
+			ids := make([]string, 0, len(idSet))
+			for id := range idSet {
+				ids = append(ids, id)
+			}
+			return json.Marshal(ids)
+		}
+		return nil, coretool.ErrLocalResourceNotFound
+	}
+}
+
+// RunLocal executes neutron natively inside the shim OS subprocess. Built-in
+// templates are selected on the host control plane and compiled locally with
+// the invocation's exact egress proxy URL.
+func RunLocal(ctx context.Context, rt *coretool.LocalRuntime) error {
+	workDir, _ := os.Getwd()
+	logger := telemetry.NopLogger()
+	if DebugFlagEnabled(rt.Args) {
+		logger = telemetry.NewLogger(telemetry.LogConfig{Debug: true, Output: os.Stderr})
+	}
+	_, err := runNeutron(ctx, rt.Args, workDir, rt.ProxyURL, os.Stdin, os.Stdout, os.Stderr, logger, nil, nil, rt, func(target string, record *sdktypes.TemplateResult) {
+		toolargs.EmitLocalArtifact(rt, "neutron", toolpb.ArtifactKindVuln, target, record)
+	})
+	return err
+}
+
+// cloneTemplateForMarshal prepares an already-compiled host template for YAML
+// round-trip into a shim subprocess without mutating the host template:
+//   - clears RequestsTCP/RequestsUDP/RequestsTLS once merged into
+//     RequestsNetwork/RequestsSSL by Template.Compile so recompilation does not
+//     duplicate protocol requests.
+//   - clears Matcher.Encoding="hex" once CompileMatchers has already decoded
+//     Matcher.Words in place so recompilation does not double-decode bytes.
+func cloneTemplateForMarshal(t *templates.Template) *templates.Template {
+	if t == nil || t.Executor == nil {
+		return t
+	}
+	cp := *t
+	if len(cp.RequestsNetwork) > 0 {
+		cp.RequestsTCP = nil
+		cp.RequestsUDP = nil
+	}
+	if len(cp.RequestsSSL) > 0 {
+		cp.RequestsTLS = nil
+	}
+	if len(cp.RequestsHTTP) > 0 {
+		cp.RequestsHTTP = cloneHTTPRequestsForMarshal(cp.RequestsHTTP)
+	}
+	if len(cp.Requests) > 0 {
+		cp.Requests = cloneHTTPRequestsForMarshal(cp.Requests)
+	}
+	if len(cp.RequestsNetwork) > 0 {
+		cp.RequestsNetwork = cloneNetworkRequestsForMarshal(cp.RequestsNetwork)
+	}
+	if len(cp.RequestsSSL) > 0 {
+		cp.RequestsSSL = cloneSSLRequestsForMarshal(cp.RequestsSSL)
+	}
+	return &cp
+}
+
+func cloneHTTPRequestsForMarshal(in []*neutronhttp.Request) []*neutronhttp.Request {
+	var out []*neutronhttp.Request
+	for i, req := range in {
+		if req == nil {
+			continue
+		}
+		sanitized, changed := sanitizeMatchersForMarshal(req.Matchers)
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronhttp.Request(nil), in...)
+		}
+		reqCopy := *req
+		reqCopy.Matchers = sanitized
+		out[i] = &reqCopy
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func cloneNetworkRequestsForMarshal(in []*neutronnet.Request) []*neutronnet.Request {
+	var out []*neutronnet.Request
+	for i, req := range in {
+		if req == nil {
+			continue
+		}
+		sanitized, changed := sanitizeMatchersForMarshal(req.Matchers)
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronnet.Request(nil), in...)
+		}
+		reqCopy := *req
+		reqCopy.Matchers = sanitized
+		out[i] = &reqCopy
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func cloneSSLRequestsForMarshal(in []*neutronssl.Request) []*neutronssl.Request {
+	var out []*neutronssl.Request
+	for i, req := range in {
+		if req == nil {
+			continue
+		}
+		sanitized, changed := sanitizeMatchersForMarshal(req.Matchers)
+		if !changed {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronssl.Request(nil), in...)
+		}
+		reqCopy := *req
+		reqCopy.Matchers = sanitized
+		out[i] = &reqCopy
+	}
+	if out == nil {
+		return in
+	}
+	return out
+}
+
+func sanitizeMatchersForMarshal(in []*neutronop.Matcher) ([]*neutronop.Matcher, bool) {
+	var out []*neutronop.Matcher
+	for i, m := range in {
+		if m == nil || m.Encoding != "hex" {
+			continue
+		}
+		if out == nil {
+			out = append([]*neutronop.Matcher(nil), in...)
+		}
+		mCopy := *m
+		mCopy.Encoding = ""
+		out[i] = &mCopy
+	}
+	if out == nil {
+		return in, false
+	}
+	return out, true
+}
+
+func runNeutron(
+	ctx context.Context,
+	rawArgs []string,
+	workDir, proxyURL string,
+	stdin io.Reader,
+	stdout, stderr io.Writer,
+	logger telemetry.Logger,
+	hostEngine *sdkneutron.Engine,
+	hostIndex *association.Index,
+	localRT *coretool.LocalRuntime,
+	onArtifact func(target string, record *sdktypes.TemplateResult),
+) (any, error) {
+	args := toolargs.NormalizeFlags(rawArgs, neutronKnownFlags, neutronFlagAliases, neutronValueFlags)
 	var flags neutronFlags
 	parser := toolargs.NewGoFlagsParser("neutron", &flags)
-	_, err = parser.ParseArgs(normalizeNucleiStyleArgs(args))
+	remaining, err := parser.ParseArgs(args)
 	if err != nil {
 		if flagsErr, ok := err.(*goflags.Error); ok && flagsErr.Type == goflags.ErrHelp {
-			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
+			var opt neutronFlags
+			fmt.Fprint(stdout, toolargs.GoFlagsHelp("neutron", &opt)+"\n")
 			return nil, nil
 		}
 		return nil, fmt.Errorf("neutron: %w", err)
 	}
-	if flags.Debug {
-		restoreDebug := telemetry.ActivateDebug(c.Logger)
+	if len(remaining) > 0 {
+		return nil, fmt.Errorf("neutron: unexpected positional arguments: %s", strings.Join(remaining, " "))
+	}
+	if flags.Debug && logger != nil {
+		restoreDebug := telemetry.ActivateDebug(logger)
 		defer restoreDebug()
-		c.Logger.Debugf("neutron debug enabled")
+		logger.Debugf("neutron debug enabled")
 	}
 	if flags.Timeout > 0 {
 		var cancel context.CancelFunc
@@ -141,14 +383,27 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		defer cancel()
 	}
 
-	targets, err := readNeutronTargets(flags.Inputs, flags.Input, flags.ListFile)
+	flags.ListFile = toolargs.ResolvePath(flags.ListFile, workDir)
+	flags.OutputFile = toolargs.ResolvePath(flags.OutputFile, workDir)
+	for i, tp := range flags.Templates {
+		flags.Templates[i] = toolargs.ResolvePath(tp, workDir)
+	}
+	if err := toolargs.ValidateOutputPath(ctx, flags.OutputFile); err != nil {
+		return nil, fmt.Errorf("neutron output: %w", err)
+	}
+
+	stdin = toolargs.CacheStdin(stdin)
+	targets, err := readNeutronTargets(ctx, flags.Inputs, flags.Input, flags.ListFile, stdin)
 	if err != nil {
 		return nil, err
 	}
 	if len(targets) == 0 && !flags.TemplateList {
+		if toolargs.IsStreamInputPath(flags.ListFile, true) {
+			return nil, nil
+		}
 		return nil, fmt.Errorf("neutron: no input targets")
 	}
-	if c.engine == nil {
+	if hostEngine == nil && localRT == nil {
 		return nil, fmt.Errorf("neutron: engine is not available")
 	}
 	if flags.Concurrency <= 0 {
@@ -158,25 +413,9 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		return nil, fmt.Errorf("neutron: --rate-limit cannot be negative")
 	}
 
-	// The Runner injects a call-scoped Hub URL into Execution.Env. Resolve it
-	// before loading -t templates: the SDK binds each request transport at
-	// compile time, so a zero-proxy loader would let an explicit template dial
-	// the target directly even though the command itself has a proxy configured.
-	proxyURL := coretool.ResolveExecutionEgress(execution, c.Proxy).ProxyURL
-	loadedTemplates, coverage, err := loadNeutronTemplatePaths(flags.Templates, proxyURL)
+	loadedTemplates, err := loadNeutronTemplatePaths(ctx, flags.Templates, stdin, proxyURL)
 	if err != nil {
 		return nil, err
-	}
-	// A template file can parse and still be dropped at compile time (protocol
-	// the engine does not implement). Without this line the difference between
-	// "the library had nothing for this target" and "the template never ran"
-	// stays invisible, which is exactly how a POC library silently stops
-	// contributing.
-	if coverage.Parsed != coverage.Compiled {
-		c.Logger.Warnf("neutron action=template-coverage paths=%d parsed=%d compiled=%d dropped=%d reason=\"unsupported protocol or invalid template body dropped at compile time; one bad YAML fails the whole -t load\"",
-			coverage.Paths, coverage.Parsed, coverage.Compiled, coverage.Parsed-coverage.Compiled)
-	} else if coverage.Parsed > 0 {
-		c.Logger.Infof("neutron action=template-coverage paths=%d parsed=%d compiled=%d", coverage.Paths, coverage.Parsed, coverage.Compiled)
 	}
 
 	opts := options{
@@ -190,51 +429,76 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		IDs:                 expandCSV(flags.TemplateID),
 		ExcludeIDs:          expandCSV(flags.ExcludeID),
 		MaxPerFinger:        flags.MaxPerFinger,
-		Concurrency:         flags.Concurrency,
-		RateLimit:           flags.RateLimit,
 		TemplateList:        flags.TemplateList,
-		Debug:               flags.Debug,
 	}
 	if err := validateNeutronSeverities(opts.Severities, opts.ExcludeSeverities); err != nil {
 		return nil, err
 	}
 
-	selected, filtered := selectNeutronTemplates(c.engine, c.index, opts)
-	if filtered && len(selected) == 0 {
-		return nil, fmt.Errorf("neutron: no templates selected")
+	var selected []*templates.Template
+	var execEngine *sdkneutron.Engine
+	var closeExecEngine func()
+
+	if localRT != nil {
+		selected, err = selectLocalNeutronTemplates(ctx, localRT, opts)
+		if err != nil {
+			return nil, err
+		}
+	} else {
+		var filtered bool
+		selected, filtered = selectNeutronTemplates(hostEngine, hostIndex, opts)
+		if len(selected) == 0 {
+			if filtered {
+				return nil, fmt.Errorf("neutron: no templates selected")
+			}
+			return nil, fmt.Errorf("neutron: no templates available")
+		}
+		execEngine = hostEngine
 	}
-	if len(selected) == 0 {
-		selected = nonNilSortedTemplates(c.engine.Get())
-	}
-	if len(selected) == 0 {
-		return nil, fmt.Errorf("neutron: no templates available")
-	}
-	opts.Templates = selected
-	opts.RestrictToTemplates = true
 
 	if flags.TemplateList {
-		result, wErr := c.writeOrReturn(flags.OutputFile, renderTemplateList(selected, flags.JSON || flags.JSONL))
+		result, wErr := writeOrReturnNeutron(ctx, flags.OutputFile, renderTemplateList(selected, flags.JSON || flags.JSONL), stdout, stderr)
 		if result != "" {
-			fmt.Fprint(execution.Stdout, result)
+			fmt.Fprint(stdout, result)
 		}
-		emitCoverage(execution, coverage)
 		return nil, wErr
 	}
 
-	c.Logger.Infof("neutron action=testing targets=%d templates=%d concurrency=%d rate_limit=%d", len(targets), len(selected), flags.Concurrency, flags.RateLimit)
+	if execEngine == nil {
+		cfg := sdkneutron.NewConfig().WithProxy(proxyURL)
+		if !opts.RestrictToTemplates {
+			cfg = cfg.WithTemplates(selected)
+		}
+		eng, err := sdkneutron.NewEngine(cfg)
+		if err != nil {
+			return nil, fmt.Errorf("neutron: initialize engine: %w", err)
+		}
+		execEngine = eng
+		closeExecEngine = func() { _ = eng.Close() }
+		if !opts.RestrictToTemplates {
+			selected = nonNilSortedTemplates(eng.Get())
+			if len(selected) == 0 {
+				closeExecEngine()
+				return nil, fmt.Errorf("neutron: no templates available")
+			}
+		}
+	}
+	if closeExecEngine != nil {
+		defer closeExecEngine()
+	}
+
+	if logger != nil {
+		logger.Infof("neutron action=testing targets=%d templates=%d concurrency=%d rate_limit=%d", len(targets), len(selected), flags.Concurrency, flags.RateLimit)
+	}
 	summary := neutronSummary{Targets: len(targets), Templates: len(selected)}
 	var sb strings.Builder
 	jsonOutput := flags.JSON || flags.JSONL
 	statsEnabled := (flags.Stats || !flags.NoStats) && !flags.NoStats
 	results := make([]*sdktypes.TemplateResult, 0, len(targets)*len(selected))
+	errSamples := truncate.NewSamples(neutronMaxErrorSamples, neutronMaxErrorSampleLen)
 
 	for _, target := range targets {
-		targetOpts := opts
-		targetOpts.Target = target
-		resultCh, err := neutronExecuteStream(ctx, c.engine, c.index, targetOpts)
-		if errors.Is(err, scanengine.ErrNoNeutronTemplates) {
-			return nil, fmt.Errorf("neutron: no templates selected")
-		}
+		resultCh, err := neutronExecuteStream(ctx, execEngine, target, selected, flags.Concurrency, flags.RateLimit, flags.Debug)
 		if err != nil {
 			return nil, fmt.Errorf("neutron execute failed: %w", err)
 		}
@@ -243,19 +507,22 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 				continue
 			}
 			summary.Executed++
-			if result.Error() != nil {
-				summary.Errors++
-			}
 			record := result.TemplateResult(target)
+			if resultErr := result.Error(); resultErr != nil {
+				summary.Errors++
+				errSamples.Add(record.TemplateID + " " + target + ": " + resultErr.Error())
+			}
 			results = append(results, record)
 			if record.Matched {
 				summary.Matched++
-				c.EmitArtifactCtx(ctx, "neutron", toolpb.ArtifactKindVuln, target, record)
+				if onArtifact != nil {
+					onArtifact(target, record)
+				}
 			}
 			if shouldPrintNeutronResult(record, flags) {
-				line := formatNeutronResult(record, jsonOutput)
+				line := formatNeutronExecutionResult(record, result, jsonOutput)
 				sb.WriteString(line)
-				fmt.Fprint(execution.Stdout, line)
+				fmt.Fprint(stdout, line)
 			}
 		}
 		if ctx.Err() != nil {
@@ -263,152 +530,172 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 		}
 	}
 
-	if statsEnabled && !flags.Silent && !jsonOutput {
-		line := fmt.Sprintf("[neutron] completed targets=%d templates=%d executed=%d matched=%d errors=%d\n",
+	if statsEnabled && !flags.Silent {
+		line := fmt.Sprintf("[neutron] completed targets=%d templates=%d executed=%d matched=%d errors=%d",
 			summary.Targets, summary.Templates, summary.Executed, summary.Matched, summary.Errors)
-		sb.WriteString(line)
-		fmt.Fprint(execution.Stdout, line)
+		if samples := errSamples.Items(); len(samples) > 0 {
+			line += fmt.Sprintf(" error_samples=[%s]", strings.Join(samples, "; "))
+		}
+		line += "\n"
+		if !jsonOutput {
+			sb.WriteString(line)
+			fmt.Fprint(stdout, line)
+		} else if stderr != nil {
+			fmt.Fprint(stderr, line)
+		}
 	}
-	emitCoverage(execution, coverage)
-	_, wErr := c.writeOrReturn(flags.OutputFile, sb.String())
+	_, wErr := writeOrReturnNeutron(ctx, flags.OutputFile, sb.String(), stdout, stderr)
 	return results, wErr
 }
 
-func normalizeNucleiStyleArgs(args []string) []string {
-	known := map[string]struct{}{
-		"-target": {}, "-list": {}, "-templates": {}, "-id": {}, "-exclude-id": {},
-		"-finger": {}, "-tags": {}, "-tag": {}, "-exclude-tags": {}, "-severity": {},
-		"-exclude-severity": {}, "-max-per-finger": {}, "-concurrency": {}, "-rate-limit": {},
-		"-timeout": {}, "-output": {}, "-json": {}, "-jsonl": {}, "-silent": {},
-		"-stats": {}, "-no-stats": {}, "-match-only": {}, "-all": {}, "-template-list": {},
-		"-restrict-templates": {},
-		"-debug":              {},
-		"-rl":                 {},
-		"-etags":              {},
-		"-eid":                {},
-		"-es":                 {},
-		"-tl":                 {},
-	}
-	aliases := map[string]string{
-		"-rl":    "-rate-limit",
-		"-etags": "-exclude-tags",
-		"-eid":   "-exclude-id",
-		"-es":    "-exclude-severity",
-		"-tl":    "-template-list",
-	}
-	out := append([]string(nil), args...)
-	for i, arg := range out {
-		key, value, hasValue := strings.Cut(arg, "=")
-		if _, ok := known[key]; ok {
-			if alias, ok := aliases[key]; ok {
-				key = alias
+func selectLocalNeutronTemplates(ctx context.Context, rt *coretool.LocalRuntime, opts options) ([]*templates.Template, error) {
+	if opts.RestrictToTemplates {
+		var allowedByFinger map[string]struct{}
+		if len(opts.Fingers) > 0 {
+			reqBytes, err := json.Marshal(neutronFingerIDsReq{Fingers: opts.Fingers, MaxPerFinger: opts.MaxPerFinger})
+			if err != nil {
+				return nil, err
 			}
-			out[i] = "-" + key
-			if hasValue {
-				out[i] += "=" + value
+			if raw, err := rt.Resource(ctx, "finger_ids:"+string(reqBytes)); err == nil && len(raw) > 0 {
+				var ids []string
+				if json.Unmarshal(raw, &ids) == nil {
+					allowedByFinger = make(map[string]struct{}, len(ids))
+					for _, id := range ids {
+						allowedByFinger[id] = struct{}{}
+					}
+				}
 			}
 		}
+		selected, filtered := selectNeutronTemplatesFrom(opts.Templates, allowedByFinger, opts)
+		if filtered && len(selected) == 0 {
+			return nil, fmt.Errorf("neutron: no templates selected")
+		}
+		if len(selected) == 0 {
+			return nil, fmt.Errorf("neutron: no templates available")
+		}
+		return selected, nil
 	}
-	return out
+
+	reqBytes, err := json.Marshal(neutronSelectReq{
+		Fingers:           opts.Fingers,
+		Tags:              opts.Tags,
+		ExcludeTags:       opts.ExcludeTags,
+		Severities:        opts.Severities,
+		ExcludeSeverities: opts.ExcludeSeverities,
+		IDs:               opts.IDs,
+		ExcludeIDs:        opts.ExcludeIDs,
+		MaxPerFinger:      opts.MaxPerFinger,
+		TemplateList:      opts.TemplateList,
+	})
+	if err != nil {
+		return nil, err
+	}
+	raw, err := rt.Resource(ctx, "select:"+string(reqBytes))
+	if err != nil {
+		return nil, err
+	}
+	var selected []*templates.Template
+	if err := yaml.Unmarshal(raw, &selected); err != nil {
+		return nil, fmt.Errorf("neutron: decode host templates: %w", err)
+	}
+	selected = nonNilSortedTemplates(selected)
+	if len(selected) == 0 {
+		return nil, fmt.Errorf("neutron: no templates selected")
+	}
+	return selected, nil
 }
 
-func (c *Command) writeOrReturn(path, content string) (string, error) {
-	if path == "" {
+var neutronKnownFlags = map[string]struct{}{
+	"-target": {}, "-input": {}, "-list": {}, "-templates": {}, "-id": {}, "-exclude-id": {},
+	"-finger": {}, "-tags": {}, "-tag": {}, "-exclude-tags": {}, "-severity": {},
+	"-exclude-severity": {}, "-max-per-finger": {}, "-concurrency": {}, "-rate-limit": {},
+	"-timeout": {}, "-output": {}, "-json": {}, "-jsonl": {}, "-silent": {},
+	"-stats": {}, "-no-stats": {}, "-match-only": {}, "-all": {}, "-template-list": {},
+	"-restrict-templates": {},
+	"-debug":              {},
+}
+
+var neutronFlagAliases = map[string]string{
+	"-rl":    "-rate-limit",
+	"-etags": "-exclude-tags",
+	"-eid":   "-exclude-id",
+	"-es":    "-exclude-severity",
+	"-tl":    "-template-list",
+}
+
+func writeOrReturnNeutron(ctx context.Context, path, content string, stdout, stderr io.Writer) (string, error) {
+	if path == "" || path == "-" || toolargs.IsStdoutPath(path) {
 		return content, nil
 	}
-	path = filepath.Clean(path)
-	if dir := filepath.Dir(path); dir != "." && dir != "" {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			return "", fmt.Errorf("neutron output: create directory: %w", err)
+	if !toolargs.IsStreamInputPath(path, true) {
+		path = filepath.Clean(path)
+		if dir := filepath.Dir(path); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0755); err != nil {
+				return "", fmt.Errorf("neutron output: create directory: %w", err)
+			}
 		}
 	}
-	if err := os.WriteFile(path, []byte(content), 0644); err != nil {
+	w, err := toolargs.OpenOutput(ctx, path, false, stdout, stderr)
+	if err != nil {
 		return "", fmt.Errorf("neutron output: %w", err)
+	}
+	_, werr := io.WriteString(w, content)
+	cerr := w.Close()
+	if werr != nil {
+		return "", fmt.Errorf("neutron output: %w", werr)
+	}
+	if cerr != nil {
+		return "", fmt.Errorf("neutron output: %w", cerr)
 	}
 	return content, nil
 }
 
-func readNeutronTargets(inputs []string, input, listFile string) ([]string, error) {
+func readNeutronTargets(ctx context.Context, inputs []string, input, listFile string, stdin io.Reader) ([]string, error) {
 	var out []string
 	out = appendNonEmpty(out, inputs...)
 	out = appendNonEmpty(out, input)
 	if listFile == "" {
 		return out, nil
 	}
-
-	f, err := os.Open(listFile)
+	lines, err := toolargs.ReadTargetLines(ctx, listFile, stdin)
 	if err != nil {
-		return nil, fmt.Errorf("neutron: open target list: %w", err)
-	}
-	defer f.Close()
-
-	scanner := bufio.NewScanner(f)
-	for scanner.Scan() {
-		line := strings.TrimSpace(scanner.Text())
-		if line == "" || strings.HasPrefix(line, "#") {
-			continue
+		if ctx != nil && ctx.Err() != nil {
+			return nil, err
 		}
-		out = append(out, line)
+		return nil, fmt.Errorf("neutron: %w", err)
 	}
-	return out, scanner.Err()
+	return append(out, lines...), nil
 }
 
-// templateCoverage counts what -t handed in versus what the engine can run.
-// A parsed template may still be dropped at compile time.
-type templateCoverage struct {
-	Paths    int
-	Parsed   int
-	Compiled int
-}
-
-func (c templateCoverage) Dropped() int {
-	if c.Parsed <= c.Compiled {
-		return 0
-	}
-	return c.Parsed - c.Compiled
-}
-
-// emitCoverage puts the compile-time drop count into the tool result itself, so
-// the model reads it in this turn and can write it down. The host log alone
-// leaves the difference between "the library had nothing" and "the template
-// never ran" invisible to the operator.
-//
-// It goes to stderr on purpose: stdout may be JSON lines (-j) or a redirected
-// file, and a notice line there would break the records the caller parses.
-func emitCoverage(execution *coretool.Execution, coverage templateCoverage) {
-	if execution == nil || execution.Stderr == nil || coverage.Dropped() == 0 {
-		return
-	}
-	fmt.Fprintf(execution.Stderr, "[neutron] template coverage: parsed=%d compiled=%d dropped=%d — unsupported protocol or invalid template body dropped at compile time; the -t set and the templates this run could use differ.\n",
-		coverage.Parsed, coverage.Compiled, coverage.Dropped())
-}
-
-func loadNeutronTemplatePaths(paths []string, proxyURL string) ([]*templates.Template, templateCoverage, error) {
+func loadNeutronTemplatePaths(ctx context.Context, paths []string, stdin io.Reader, proxyURL string) ([]*templates.Template, error) {
 	if len(paths) == 0 {
-		return nil, templateCoverage{}, nil
+		return nil, nil
 	}
 	cfg := sdkneutron.NewConfig().WithProxy(proxyURL)
 	engine, err := sdkneutron.NewEngine(cfg.WithTemplates([]*templates.Template{minimalCompilableTemplate()}))
 	if err != nil {
-		return nil, templateCoverage{}, fmt.Errorf("neutron: initialize template loader: %w", err)
+		return nil, fmt.Errorf("neutron: initialize template loader: %w", err)
 	}
 	defer engine.Close()
-	var coverage templateCoverage
 	for _, path := range paths {
 		path = strings.TrimSpace(path)
 		if path == "" {
 			continue
 		}
-		// Parse first so the parsed count is observable: AddPocsFile hides it,
-		// and without the input number a compile-time drop cannot be reported.
-		pocs, err := provider.NewFileProvider("", path).POCs(context.Background())
-		if err != nil {
-			return nil, templateCoverage{}, fmt.Errorf("neutron: load templates %s: %w", path, err)
+		loadPath := path
+		if toolargs.IsStreamInputPath(path, true) {
+			tmpPath, _, matErr := toolargs.MaterializeInputFile(ctx, path, stdin)
+			if matErr != nil {
+				if ctx != nil && ctx.Err() != nil {
+					return nil, ctx.Err()
+				}
+				return nil, fmt.Errorf("neutron: load templates %s: %w", path, matErr)
+			}
+			defer os.Remove(tmpPath)
+			loadPath = tmpPath
 		}
-		coverage.Paths++
-		coverage.Parsed += len(pocs)
-		if err := engine.AddPocs(pocs); err != nil {
-			return nil, templateCoverage{}, fmt.Errorf("neutron: compile templates %s: %w", path, err)
+		if err := engine.AddPocsFile(loadPath); err != nil {
+			return nil, fmt.Errorf("neutron: load templates %s: %w", path, err)
 		}
 	}
 
@@ -419,8 +706,7 @@ func loadNeutronTemplatePaths(paths []string, proxyURL string) ([]*templates.Tem
 		}
 		loaded = append(loaded, tmpl)
 	}
-	coverage.Compiled = len(loaded)
-	return nonNilSortedTemplates(loaded), coverage, nil
+	return nonNilSortedTemplates(loaded), nil
 }
 
 const minimalTemplateID = "__cyber_neutron_loader__"
@@ -476,6 +762,34 @@ func shouldPrintNeutronResult(record *sdktypes.TemplateResult, flags neutronFlag
 	return record.Matched
 }
 
+type neutronJSONOutput struct {
+	*sdktypes.TemplateResult
+	Extracted        bool     `json:"extracted,omitempty"`
+	Extracts         []string `json:"extracts,omitempty"`
+	Error            string   `json:"error,omitempty"`
+	ProtocolComplete bool     `json:"protocol_complete,omitempty"`
+}
+
+func formatNeutronExecutionResult(record *sdktypes.TemplateResult, exec *neutronExecutionItem, jsonOutput bool) string {
+	if !jsonOutput {
+		return formatNeutronResult(record, false)
+	}
+	payload := neutronJSONOutput{TemplateResult: record}
+	if exec != nil {
+		payload.Extracted = exec.Extracted
+		payload.Extracts = exec.Extracts
+		payload.ProtocolComplete = exec.ProtocolComplete
+		if exec.Err != nil {
+			payload.Error = exec.Err.Error()
+		}
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return ""
+	}
+	return string(data) + "\n"
+}
+
 func formatNeutronResult(record *sdktypes.TemplateResult, jsonOutput bool) string {
 	if jsonOutput {
 		data, err := json.Marshal(record)
@@ -521,11 +835,13 @@ func cleanTemplateTags(tmpl *templates.Template) []string {
 	return tags
 }
 
-var neutronFileFlags = map[string]bool{
-	"-l": true, "--list": true,
-	"-o": true, "--output": true,
-	"-t": true, "--templates": true,
+// DebugFlagEnabled reports whether args enables neutron's --debug flag.
+func DebugFlagEnabled(args []string) bool {
+	normalized := toolargs.NormalizeFlags(args, neutronKnownFlags, neutronFlagAliases, neutronValueFlags)
+	return toolargs.BoolFlagEnabledWith(normalized, map[string]bool{"--debug": true}, neutronValueFlags)
 }
+
+var neutronValueFlags = toolargs.GoFlagsValueFlags(&neutronFlags{})
 
 func appendNonEmpty(parts []string, values ...string) []string {
 	for _, v := range values {

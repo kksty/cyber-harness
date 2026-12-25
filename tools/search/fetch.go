@@ -4,11 +4,11 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
-	"os"
 	"regexp"
 	"strings"
 	"sync"
@@ -18,11 +18,14 @@ import (
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/core/truncate"
+	"github.com/chainreactors/cyber/tools/toolargs"
 )
 
 const (
 	fetchTimeout   = 60 * time.Second
 	maxFetchBody   = truncate.MaxFetchBody
+	errPreviewLen  = 500
+	errPreviewRead = 32 << 10
 	maxURLLength   = 2000
 	maxRedirects   = 10
 	fetchUserAgent = "Mozilla/5.0 (compatible; cyber/1.0; +https://github.com/chainreactors/cyber-harness)"
@@ -163,7 +166,7 @@ func (c *FetchCommand) WithProxyCA(ca string) *FetchCommand {
 	return c
 }
 
-func fetchClientForProxy(proxy, caPath string) (*http.Client, error) {
+func fetchClientForProxy(ctx context.Context, workDir, proxy, caPath string) (*http.Client, error) {
 	transport := http.DefaultTransport.(*http.Transport).Clone() //nolint:errcheck // DefaultTransport is always *http.Transport
 	// Never inherit an ambient process proxy; the invocation's resolved route is
 	// the sole egress authority for this request.
@@ -184,7 +187,7 @@ func fetchClientForProxy(proxy, caPath string) (*http.Client, error) {
 		if err != nil || pool == nil {
 			pool = x509.NewCertPool()
 		}
-		pem, err := os.ReadFile(caPath)
+		pem, err := toolargs.ReadInputBytes(ctx, toolargs.ResolvePath(caPath, workDir), nil)
 		if err != nil {
 			return nil, fmt.Errorf("fetch: read CA bundle %q: %w", caPath, err)
 		}
@@ -208,6 +211,10 @@ func (c *FetchCommand) Run(ctx context.Context, execution *coretool.Execution) (
 	defer telemetry.RecoverAsError("fetch", &err)
 	args := execution.Args
 	rawURL, extract, err := parseFetchArgs(args)
+	if errors.Is(err, errFetchHelp) {
+		fmt.Fprintln(execution.Stdout, c.Usage())
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -230,10 +237,12 @@ func (c *FetchCommand) Run(ctx context.Context, execution *coretool.Execution) (
 	}
 
 	egress := coretool.ResolveExecutionEgress(execution, c.proxy)
-	client, err := fetchClientForProxy(egress.ProxyURL, egress.CAPath)
+	workDir := toolargs.ExecutionDir(ctx, execution.Dir, "")
+	client, err := fetchClientForProxy(ctx, workDir, egress.ProxyURL, egress.CAPath)
 	if err != nil {
 		return nil, err
 	}
+	defer client.CloseIdleConnections()
 	result, redir, err := c.fetchWithRedirects(ctx, client, normalizedURL, 0)
 	if err != nil {
 		return nil, err
@@ -337,7 +346,7 @@ func (c *FetchCommand) fetchWithRedirects(ctx context.Context, client *http.Clie
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, nil, fmt.Errorf("HTTP %d %s", resp.StatusCode, http.StatusText(resp.StatusCode))
+		return nil, nil, fmt.Errorf("HTTP %d %s%s", resp.StatusCode, http.StatusText(resp.StatusCode), errorBodyPreview(resp))
 	}
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxFetchBody))
@@ -352,6 +361,29 @@ func (c *FetchCommand) fetchWithRedirects(ctx context.Context, client *http.Clie
 		code:        resp.StatusCode,
 		codeText:    http.StatusText(resp.StatusCode),
 	}, nil, nil
+}
+
+func errorBodyPreview(resp *http.Response) string {
+	contentType := resp.Header.Get("Content-Type")
+	if isBinaryContentType(contentType) {
+		return ""
+	}
+	body, err := io.ReadAll(io.LimitReader(resp.Body, errPreviewRead))
+	if err != nil || len(body) == 0 {
+		return ""
+	}
+	if contentType == "" && isBinaryContentType(http.DetectContentType(body)) {
+		return ""
+	}
+	content := string(body)
+	if strings.Contains(contentType, "text/html") || strings.Contains(contentType, "application/xhtml") {
+		content = htmlToMarkdown(content)
+	}
+	preview := truncate.Clip(content, errPreviewLen)
+	if preview == "" {
+		return ""
+	}
+	return "\nBody preview: " + preview
 }
 
 func isRedirectStatus(code int) bool {
@@ -522,11 +554,15 @@ func formatRedirectMessage(redir *redirectInfo) string {
 // Argument parsing
 // ---------------------------------------------------------------------------
 
+var errFetchHelp = errors.New("search fetch: help requested")
+
 func parseFetchArgs(args []string) (rawURL, extract string, err error) {
 	var extractParts []string
 
 	for i := 0; i < len(args); i++ {
 		switch args[i] {
+		case "-h", "--help":
+			return "", "", errFetchHelp
 		case "--extract":
 			if i+1 >= len(args) {
 				return "", "", fmt.Errorf("search fetch: --extract requires a value")

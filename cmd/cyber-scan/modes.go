@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"strings"
 	"time"
 
@@ -156,7 +157,7 @@ func unavailableScannerError(name string) error {
 	return fmt.Errorf("%s is not available: its required configuration or resources are missing", name)
 }
 
-func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) (profile.Profile, error), option *cfg.Option, rest []string, logger telemetry.Logger, outputTask *taskcli.Output) (runErr error) {
+func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) (profile.Profile, error), option *cfg.Option, rest []string, stdin io.Reader, logger telemetry.Logger, outputTask *taskcli.Output) (runErr error) {
 	if cfg.IsScannerHelpRequest(rest) {
 		usage, ok := productScannerUsage(rest[0])
 		if !ok && productScannerAvailable(rest[0]) {
@@ -254,8 +255,8 @@ func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) 
 	}
 
 	outputTask.Observe(application)
-	if option.Debug && scannerCommandSupportsDebug(scannerArgs[0]) && !toolargs.BoolFlagEnabled(scannerArgs[1:], "--debug") {
-		scannerArgs = append(scannerArgs, "--debug")
+	if option.Debug && scannerCommandSupportsDebug(scannerArgs[0]) && !scannerDebugFlagEnabled(scannerArgs) {
+		scannerArgs = toolargs.InsertBeforeDoubleDash(scannerArgs, "--debug")
 	}
 
 	if option.AI && scannerArgs[0] != "scan" {
@@ -267,7 +268,7 @@ func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) 
 	}
 
 	if option.NoColor && scannerArgs[0] == "scan" && !toolargs.HasFlag(scannerArgs[1:], "--no-color") {
-		scannerArgs = append(scannerArgs, "--no-color")
+		scannerArgs = toolargs.InsertBeforeDoubleDash(scannerArgs, "--no-color")
 	}
 	sessionID := fmt.Sprintf("scan-%d", time.Now().UnixNano())
 	turnID := sessionID + "-run"
@@ -324,7 +325,8 @@ func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) 
 	streaming := shouldStreamScannerOutput(scannerArgs)
 	var outputErr error
 	var captured strings.Builder
-	execution, err := bash.RunForeground(ctx, coretool.JoinCommandLine(scannerArgs[0], scannerArgs[1:]), terminaltool.Options{
+	execution, err := bash.RunForeground(ctx, bash.QuoteCommandLine(scannerArgs[0], scannerArgs[1:]), terminaltool.Options{
+		Stdin: scannerStdin(stdin),
 		OnOutput: func(data []byte) {
 			if streaming {
 				if outputErr == nil {
@@ -361,9 +363,6 @@ func runDirectScannerMode(ctx context.Context, newProfile func(profile.Request) 
 	if !retained && execution.ID != "" {
 		return fmt.Errorf("command session %s is no longer available", execution.ID)
 	}
-	// A built-in command runs in-process, so it has no exit code and the exit
-	// status reads zero however the command ended. The unit's terminal state is
-	// the failure, and Reason carries the tool's own error text.
 	if retained && info.State != proc.StateCompleted {
 		if info.Reason != "" {
 			return errors.New(info.Reason)
@@ -394,19 +393,39 @@ func directScannerDebugEnabled(option *cfg.Option, scannerArgs []string) bool {
 	if option != nil && option.Debug {
 		return true
 	}
-	if len(scannerArgs) == 0 || !scannerCommandSupportsDebug(scannerArgs[0]) {
+	return scannerDebugFlagEnabled(scannerArgs)
+}
+
+func scannerDebugFlagEnabled(scannerArgs []string) bool {
+	if len(scannerArgs) == 0 {
 		return false
 	}
-	return toolargs.BoolFlagEnabled(scannerArgs[1:], "--debug")
+	return scannerDebugFlagEnabledFor(scannerArgs[0], scannerArgs[1:])
 }
 
 func scannerCommandSupportsDebug(name string) bool {
 	switch name {
-	case "scan", "gogo", "spray", "zombie", "neutron", "proton":
+	case "scan", "gogo", "spray", "zombie", "neutron", "proton", "katana":
 		return true
 	default:
 		return false
 	}
+}
+
+// scannerStdin returns the CLI's stdin for a direct scanner command when it is
+// redirected (`echo url | cyber-scan spray -l -`). An interactive terminal is
+// not forwarded: the command runs in its own process group, where reading the
+// controlling terminal would stop it with SIGTTIN.
+func scannerStdin(stdin io.Reader) io.Reader {
+	file, ok := stdin.(*os.File)
+	if !ok {
+		return stdin
+	}
+	info, err := file.Stat()
+	if err != nil || info.Mode()&os.ModeCharDevice != 0 {
+		return nil
+	}
+	return file
 }
 
 func emitSessionStarted(application aop.EventPublisher, sessionID, agentName string, started *aop.SessionStarted, historyMode types.SessionHistory_Mode) {

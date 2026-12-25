@@ -12,11 +12,11 @@ import (
 	"sync"
 	"time"
 
-	"github.com/chainreactors/cyber/core/operation"
 	"github.com/chainreactors/cyber/core/telemetry"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/core/truncate"
 	"github.com/chainreactors/cyber/tools/headless"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/go-rod/rod"
 	"github.com/go-rod/rod/lib/launcher"
 	"github.com/go-rod/rod/lib/proto"
@@ -269,6 +269,12 @@ Examples:
 // Execute dispatches to the appropriate sub-command.
 func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any, err error) {
 	defer telemetry.RecoverAsError("playwright", &err)
+	ctx = withExecIO(ctx, playwrightExecIO{
+		workDir: toolargs.ExecutionDir(ctx, execution.Dir, c.workDir),
+		stdin:   execution.Stdin,
+		stdout:  execution.Stdout,
+		stderr:  execution.Stderr,
+	})
 	args := execution.Args
 	if len(args) == 0 {
 		return nil, fmt.Errorf("playwright: subcommand required\n\n%s", c.Usage())
@@ -296,6 +302,13 @@ func (c *Command) Run(ctx context.Context, execution *coretool.Execution) (_ any
 
 	sub := args[0]
 	subArgs := args[1:]
+
+	if isHelpArg(sub) || sub == "help" || (len(subArgs) > 0 && isHelpArg(subArgs[0])) {
+		if execution.Stdout != nil {
+			fmt.Fprint(execution.Stdout, c.Usage()+"\n")
+		}
+		return nil, nil
+	}
 
 	if globalSession != "" {
 		subArgs = c.injectGlobalSession(sub, subArgs, globalSession)
@@ -772,13 +785,26 @@ func (c *Command) execGoto(ctx context.Context, args []string) (string, error) {
 		return "", fmt.Errorf("playwright goto: extract text: %w", err)
 	}
 
-	return formatTextOutput(opts.url, text), nil
+	displayURL := opts.url
+	if info, infoErr := page.Info(); infoErr == nil && info != nil && info.URL != "" {
+		displayURL = info.URL
+	}
+	return formatTextOutput(displayURL, text), nil
 }
 
 func (c *Command) execScreenshot(ctx context.Context, args []string) (string, error) {
 	opts, err := parseScreenshotOpts(args, c.Usage())
 	if err != nil {
 		return "", err
+	}
+
+	outFile := opts.output
+	if outFile == "" {
+		outFile = fmt.Sprintf("screenshot_%d.png", time.Now().Unix())
+	}
+	outPath := c.resolveExecPath(ctx, outFile)
+	if err := toolargs.ValidateOutputPath(ctx, outPath); err != nil {
+		return "", fmt.Errorf("playwright screenshot: %w", err)
 	}
 
 	page, cleanup, err := c.newPage(ctx, opts.commonOpts)
@@ -815,13 +841,7 @@ func (c *Command) execScreenshot(ctx context.Context, args []string) (string, er
 		return "", fmt.Errorf("playwright screenshot: capture: %w", err)
 	}
 
-	outFile := opts.output
-	if outFile == "" {
-		outFile = fmt.Sprintf("screenshot_%d.png", time.Now().Unix())
-	}
-	outPath := resolvePath(ctx, c.workDir, outFile)
-
-	if err := writeFile(outPath, data); err != nil {
+	if err := writeFile(ctx, outPath, data); err != nil {
 		return "", fmt.Errorf("playwright screenshot: write: %w", err)
 	}
 
@@ -954,6 +974,15 @@ func (c *Command) execPDF(ctx context.Context, args []string) (string, error) {
 		return "", err
 	}
 
+	outFile := opts.output
+	if outFile == "" {
+		outFile = fmt.Sprintf("page_%d.pdf", time.Now().Unix())
+	}
+	outPath := c.resolveExecPath(ctx, outFile)
+	if err := toolargs.ValidateOutputPath(ctx, outPath); err != nil {
+		return "", fmt.Errorf("playwright pdf: %w", err)
+	}
+
 	page, cleanup, err := c.newPage(ctx, opts.commonOpts)
 	if err != nil {
 		return "", err
@@ -989,13 +1018,7 @@ func (c *Command) execPDF(ctx context.Context, args []string) (string, error) {
 		return "", fmt.Errorf("playwright pdf: read: %w", err)
 	}
 
-	outFile := opts.output
-	if outFile == "" {
-		outFile = fmt.Sprintf("page_%d.pdf", time.Now().Unix())
-	}
-	outPath := resolvePath(ctx, c.workDir, outFile)
-
-	if err := writeFile(outPath, data); err != nil {
+	if err := writeFile(ctx, outPath, data); err != nil {
 		return "", fmt.Errorf("playwright pdf: write: %w", err)
 	}
 
@@ -1383,6 +1406,10 @@ func parsePDFOpts(args []string, usage string) (pdfOpts, error) {
 	return opts, nil
 }
 
+func isHelpArg(arg string) bool {
+	return arg == "-h" || arg == "--help"
+}
+
 // injectGlobalSession prepends the global session name (-s flag or
 // PLAYWRIGHT_CLI_SESSION env) into subArgs when the command needs it.
 func (c *Command) injectGlobalSession(sub string, subArgs []string, globalSession string) []string {
@@ -1482,16 +1509,37 @@ func formatNetworkOutput(url string, entries []netEntry) string {
 // Helpers
 // ---------------------------------------------------------------------------
 
-// resolvePath resolves command input/output paths. A session workspace set on
-// the invocation wins over the command's agent-level default, so playwright
-// screenshots, PDFs, HAR and storage files land in the run's case directory
-// instead of the agent process directory (Saker fork patch 4).
-func resolvePath(ctx context.Context, workDir, file string) string {
-	if filepath.IsAbs(file) {
-		return file
+type playwrightExecIOKey struct{}
+
+type playwrightExecIO struct {
+	workDir string
+	stdin   io.Reader
+	stdout  io.Writer
+	stderr  io.Writer
+}
+
+func withExecIO(ctx context.Context, execIO playwrightExecIO) context.Context {
+	return context.WithValue(ctx, playwrightExecIOKey{}, execIO)
+}
+
+func execIOFromContext(ctx context.Context) playwrightExecIO {
+	if ctx == nil {
+		return playwrightExecIO{}
 	}
-	workDir = operation.WorkDirFromContext(ctx, workDir)
-	return filepath.Join(workDir, file)
+	v, _ := ctx.Value(playwrightExecIOKey{}).(playwrightExecIO)
+	return v
+}
+
+func (c *Command) resolveExecPath(ctx context.Context, file string) string {
+	workDir := execIOFromContext(ctx).workDir
+	if workDir == "" {
+		workDir = toolargs.ExecutionDir(ctx, "", c.workDir)
+	}
+	return toolargs.ResolvePath(file, workDir)
+}
+
+func readInputFile(ctx context.Context, path string) ([]byte, error) {
+	return toolargs.ReadInputBytes(ctx, path, execIOFromContext(ctx).stdin)
 }
 
 // netEntry used in network capture output formatting.
@@ -1613,10 +1661,26 @@ func responseContentType(resp *proto.NetworkResponse) string {
 	return resp.MIMEType
 }
 
-func writeFile(path string, data []byte) error {
-	dir := filepath.Dir(path)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+func writeFile(ctx context.Context, path string, data []byte) error {
+	if err := toolargs.ValidateOutputPath(ctx, path); err != nil {
 		return err
 	}
-	return os.WriteFile(path, data, 0o644)
+	if !toolargs.IsStreamInputPath(path, true) {
+		if dir := filepath.Dir(path); dir != "." && dir != "" {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				return err
+			}
+		}
+	}
+	execIO := execIOFromContext(ctx)
+	w, err := toolargs.OpenOutput(ctx, path, false, execIO.stdout, execIO.stderr)
+	if err != nil {
+		return err
+	}
+	_, werr := w.Write(data)
+	cerr := w.Close()
+	if werr != nil {
+		return werr
+	}
+	return cerr
 }

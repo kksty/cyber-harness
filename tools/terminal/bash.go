@@ -6,8 +6,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -21,7 +23,6 @@ import (
 	procbus "github.com/chainreactors/cyber/core/proc"
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/core/truncate"
-	"github.com/chainreactors/cyber/core/types"
 
 	"github.com/chainreactors/cyber/pkg/output"
 	"github.com/chainreactors/utils/proc"
@@ -41,6 +42,7 @@ const (
 type Options struct {
 	interactive bool
 	keepStdin   bool
+	argv        []string
 	route       coretool.Egress
 	Name        string
 	WorkDir     string
@@ -61,11 +63,16 @@ type BashTool struct {
 	processWG      sync.WaitGroup
 	workDir        string
 	timeout        int
+	shell          ShellInfo
 	egressProxy    string
 	egressProxyCA  string
 	egressResolver func(context.Context) (proxyURL, caPath string, release func())
 	tasks          *procbus.Manager
 	registry       coretool.CommandExecutor
+	bridgeMu       sync.Mutex
+	bridge         *CommandBridge
+	bridgeClosed   bool
+	shellMu        sync.RWMutex
 	hiddenCommands map[string]struct{}
 	maxTimeout     time.Duration
 	closeOnce      sync.Once
@@ -76,19 +83,101 @@ func NewBashTool(workDir string, timeout int, registry *hooks.Registry) *BashToo
 	if timeout <= 0 {
 		timeout = defaultTimeout
 	}
-	return &BashTool{workDir: workDir, timeout: timeout, hooks: registry, tasks: procbus.NewManager()}
+	tool := &BashTool{
+		workDir: workDir,
+		timeout: timeout,
+		shell:   DetectShell(),
+		hooks:   registry,
+		tasks:   procbus.NewManager(),
+	}
+	tool.tasks.SetEnvProvider(tool.bridgeHostEnv)
+	return tool
 }
 
-func (t *BashTool) Manager() *procbus.Manager      { return t.tasks }
+func (t *BashTool) Manager() *procbus.Manager { return t.tasks }
+func (t *BashTool) Shell() ShellInfo {
+	t.shellMu.RLock()
+	defer t.shellMu.RUnlock()
+	return t.shell
+}
+func (t *BashTool) WithShell(s ShellInfo) *BashTool {
+	t.shellMu.Lock()
+	t.shell = s
+	t.shellMu.Unlock()
+	return t
+}
 func (t *BashTool) SetEgressProxy(proxy string)    { t.egressProxy = proxy }
 func (t *BashTool) SetEgressProxyCA(caPath string) { t.egressProxyCA = caPath }
 func (t *BashTool) SetEgressResolver(fn func(context.Context) (string, string, func())) {
 	t.egressResolver = fn
 }
 
-// SetCommandRegistry supplies the profile-owned command boundary before use.
+// SetCommandRegistry supplies the profile-owned command boundary before use
+// and starts the persistent command bridge listener immediately. Shim link
+// synchronization happens once all extensions finish registering commands
+// (on first command/PTY use), avoiding partial intermediate directories.
 func (t *BashTool) SetCommandRegistry(registry coretool.CommandExecutor) {
+	t.bridgeMu.Lock()
 	t.registry = registry
+	b := t.bridge
+	closed := t.bridgeClosed
+	t.bridgeMu.Unlock()
+	if b != nil {
+		b.SetRegistry(registry)
+		if !closed && b.BinDir() != "" {
+			_, _ = t.ensureBridge()
+		}
+		return
+	}
+	if registry != nil && !closed {
+		_, _ = t.startBridge()
+	}
+}
+
+func (t *BashTool) startBridge() (*CommandBridge, error) {
+	t.bridgeMu.Lock()
+	defer t.bridgeMu.Unlock()
+	if t.bridgeClosed || t.registry == nil {
+		return nil, nil
+	}
+	if t.bridge != nil {
+		return t.bridge, nil
+	}
+	b, err := newCommandBridge(t.workDir, t.registry, t.isCommandAllowed)
+	if err != nil {
+		return nil, err
+	}
+	t.bridge = b
+	return b, nil
+}
+
+func (t *BashTool) ensureBridge() (*CommandBridge, error) {
+	b, err := t.startBridge()
+	if err != nil || b == nil {
+		return b, err
+	}
+	if _, err := b.Sync(t.commandNames()); err != nil {
+		return b, err
+	}
+	return b, nil
+}
+
+// Bridge returns the persistent command bridge, if initialized.
+func (t *BashTool) Bridge() *CommandBridge {
+	t.bridgeMu.Lock()
+	defer t.bridgeMu.Unlock()
+	return t.bridge
+}
+
+func (t *BashTool) bridgeHostEnv() []string {
+	env := t.runEnv(nil)
+	if b, _ := t.ensureBridge(); b != nil {
+		env = b.Env(env, "")
+	}
+	if shell := t.Shell(); shell.POSIX {
+		env = preparePOSIXShellEnv(shell, env)
+	}
+	return env
 }
 
 func (t *BashTool) WithForegroundTimeoutCeiling(max time.Duration) *BashTool {
@@ -104,12 +193,21 @@ func (t *BashTool) Close() {
 		t.processMu.Unlock()
 		t.tasks.Shutdown()
 		t.processWG.Wait()
+		t.bridgeMu.Lock()
+		t.bridgeClosed = true
+		b := t.bridge
+		t.bridge = nil
+		t.bridgeMu.Unlock()
+		if b != nil {
+			b.Close()
+		}
 	})
 }
 
-// HideCommands removes control-only commands from Bash discovery.
+// HideCommands removes control-only commands from Bash discovery and bridge execution.
 // Profiles configure this before publishing the Bash tool.
 func (t *BashTool) HideCommands(names ...string) {
+	t.bridgeMu.Lock()
 	if t.hiddenCommands == nil {
 		t.hiddenCommands = make(map[string]struct{}, len(names))
 	}
@@ -118,19 +216,44 @@ func (t *BashTool) HideCommands(names ...string) {
 			t.hiddenCommands[name] = struct{}{}
 		}
 	}
+	needSync := !t.bridgeClosed && t.bridge != nil && t.bridge.BinDir() != ""
+	t.bridgeMu.Unlock()
+	if needSync {
+		_, _ = t.ensureBridge()
+	}
+}
+
+func (t *BashTool) isCommandAllowed(name string) bool {
+	if isReservedShellName(name) {
+		return false
+	}
+	t.bridgeMu.Lock()
+	_, hidden := t.hiddenCommands[name]
+	t.bridgeMu.Unlock()
+	return !hidden
 }
 
 func (t *BashTool) commandNames() []string {
-	if t.registry == nil {
+	t.bridgeMu.Lock()
+	reg := t.registry
+	var hidden map[string]struct{}
+	if len(t.hiddenCommands) > 0 {
+		hidden = make(map[string]struct{}, len(t.hiddenCommands))
+		for k := range t.hiddenCommands {
+			hidden[k] = struct{}{}
+		}
+	}
+	t.bridgeMu.Unlock()
+	if reg == nil {
 		return nil
 	}
-	names := t.registry.Names()
-	if len(t.hiddenCommands) == 0 {
-		return names
-	}
-	visible := names[:0]
+	names := reg.Names()
+	visible := make([]string, 0, len(names))
 	for _, name := range names {
-		if _, hidden := t.hiddenCommands[name]; !hidden {
+		if isReservedShellName(name) {
+			continue
+		}
+		if _, isHidden := hidden[name]; !isHidden {
 			visible = append(visible, name)
 		}
 	}
@@ -153,17 +276,19 @@ func (t *BashTool) WithEgressResolver(fn func(context.Context) (string, string, 
 }
 
 func (t *BashTool) Description() string {
-	desc := "Execute a shell command and return its output. Shell syntax is POSIX sh (embedded interpreter); external programs run on the " + runtime.GOOS + "/" + runtime.GOARCH + " host. Relative file paths use the invocation working directory. Host paths and any WSL distribution's paths/packages belong to separate environments."
-	if t.registry != nil {
-		if names := t.commandNames(); len(names) > 0 {
-			desc += " IMPORTANT: This tool also handles pseudo-commands (" + strings.Join(names, ", ") + "). Pass them as the command parameter."
-		}
+	shellName := t.Shell().Kind
+	if shellName == "" {
+		shellName = "sh"
+	}
+	desc := fmt.Sprintf("Execute a command in the host's native %s shell and return its output.", shellName)
+	if names := t.commandNames(); len(names) > 0 {
+		desc += " Built-in commands (" + strings.Join(names, ", ") + ") are directly available on PATH and work in native pipelines, redirections, scripts, and subprocesses."
 	}
 	return desc
 }
 
 type BashArgs struct {
-	Command string `json:"command" jsonschema:"description=The command to execute. For shell commands: any valid sh command. For pseudo-commands (scan, gogo, tmux, etc.): pass them directly here."`
+	Command string `json:"command" jsonschema:"description=The command to execute in the host native shell. Built-in commands (scan, gogo, tmux, etc.) are available directly on PATH and compose with pipes, redirects, and scripts."`
 	Wait    int    `json:"wait,omitempty" jsonschema:"minimum=0,description=Foreground wait in seconds. 0 waits until completion unless interrupted by Inbox. A positive value moves a still-running command to background after that many seconds without canceling it. Interruption also releases the wait; the same tmux session continues."`
 	Timeout int    `json:"timeout,omitempty" jsonschema:"minimum=0,description=Maximum total command runtime in seconds. 0 means unlimited when explicitly provided. Omit to use the default (600s). The timeout continues to apply after a command moves to background."`
 
@@ -333,7 +458,14 @@ func (t *BashTool) RunForegroundTool(ctx context.Context, command string, option
 	return result, nil
 }
 
-// start creates one managed interpreter session for a shell script.
+// QuoteCommandLine formats a command and arguments for the active native shell.
+func (t *BashTool) QuoteCommandLine(name string, args []string) string {
+	return quoteShellCommandLine(t.Shell(), name, args)
+}
+
+// start creates one tmux-managed session for a command:
+//  1. Interactive single external command (`tmux new-session bash`) -> real PTY with bridge env.
+//  2. Everything else -> real native OS shell with bridge links on PATH.
 func (t *BashTool) start(ctx context.Context, command string, options Options) (*coretool.Execution, error) {
 	if strings.TrimSpace(command) == "" {
 		return nil, fmt.Errorf("empty command")
@@ -355,47 +487,160 @@ func (t *BashTool) start(ctx context.Context, command string, options Options) (
 	if workDir == "" {
 		workDir = t.workDir
 	}
-	script, err := parseShellCommand(command)
-	if err != nil {
-		return nil, err
+
+	bridge, bridgeErr := t.ensureBridge()
+	if bridgeErr != nil {
+		return nil, bridgeErr
 	}
-	if len(script.Stmts) == 0 {
-		return nil, fmt.Errorf("empty command")
-	}
-	env := t.runEnv(mergeToolEnv(operation.ToolEnvFromContext(ctx),
-		invocationToolEnv(operation.InvocationFromContext(ctx), options.Env)))
-	if options.interactive {
-		if argv, ok := t.literalExternal(script); ok {
-			execution := coretool.NewExecution(t.tasks, command, argv[1:], workDir, env)
-			info, err := t.tasks.Start(ctx, procSpec(options.Name, command, timeout), proc.TTY(proc.ProcOptions{
-				Binary: argv[0], Args: argv[1:], Dir: workDir, Env: env,
-			}))
+	env := coretool.MergeEnv(os.Environ(), t.runEnv(options.Env))
+	shell := t.Shell()
+
+	if options.interactive && len(options.argv) > 0 && !t.isBridgeCommandForShell(options.argv[0], shell) && !isShellBuiltin(shell, options.argv[0]) {
+		ttyEnv := env
+		if shell.POSIX {
+			ttyEnv = withLogicalPWD(ttyEnv, workDir)
+		}
+		binary := options.argv[0]
+		if shell.POSIX && shell.Binary != "" && (strings.EqualFold(binary, shell.Kind) || strings.EqualFold(binary, shell.Kind+".exe")) {
+			binary = shell.Binary
+		}
+		execution := coretool.NewExecution(t.tasks, command, options.argv[1:], workDir, ttyEnv)
+		execution.Route = options.route
+		attachment := proc.AttachFunc(func(runCtx context.Context) (*proc.Attached, error) {
+			ctxID := bindBridgeEnv(runCtx, bridge, execution)
+			if shell.POSIX {
+				execution.Env = preparePOSIXShellEnv(shell, execution.Env)
+			}
+			resolvedBinary := resolveBinaryInEnv(binary, execution.Env, bridge.BinDir())
+			attached, err := proc.TTY(proc.ProcOptions{
+				Binary: resolvedBinary, Args: options.argv[1:], Dir: workDir, Env: execution.Env, EnvMode: proc.EnvReplace,
+			}).Start(runCtx)
 			if err != nil {
+				bridge.DrainContext(ctxID, nil)
 				return nil, err
 			}
-			execution.BindID(info.ID)
-			return execution, nil
+			origWait := attached.Wait
+			attached.Wait = func() proc.Result {
+				res := origWait()
+				bridge.DrainContext(ctxID, func() {
+					if attached.Signal != nil {
+						_ = attached.Signal(proc.SigKill)
+					}
+				})
+				return res
+			}
+			return attached, nil
+		})
+		info, err := t.tasks.Start(ctx, procSpec(options.Name, command, timeout), attachment)
+		if err != nil {
+			return nil, err
+		}
+		execution.BindID(info.ID)
+		return execution, nil
+	}
+
+	execution := coretool.NewExecution(t.tasks, command, nil, workDir, env)
+	execution.Route = options.route
+	sessionSpec := procSpec(options.Name, command, timeout)
+	if !options.interactive {
+		if kind := t.classifyTmuxControl(command, shell); kind != "" {
+			sessionSpec.Kind = kind
 		}
 	}
-	execution := coretool.NewExecution(t.tasks, command, nil, workDir, env)
-	if spec, args, ok := t.literalBuiltin(script); ok {
-		execution.Command, execution.Args = spec.Name, args
-	}
-	sessionSpec := procSpec(options.Name, command, timeout)
-	if execution.Command == command {
-		sessionSpec.OutputFile = filepath.Join(workDir, ".cyber", "output", strings.ReplaceAll(aop.EnvelopeID(), ":", "-")+".log")
-		sessionSpec.OutputFileAfterBytes = truncate.DefaultMaxBytes
-		sessionSpec.OutputFileAfterLines = truncate.DefaultMaxLines
-	}
-	info, err := t.tasks.Start(ctx, sessionSpec, t.interpreterAttachment(script, execution, options))
+	sessionSpec.OutputFile = filepath.Join(workDir, ".cyber", "output", strings.ReplaceAll(aop.EnvelopeID(), ":", "-")+".log")
+	sessionSpec.OutputFileAfterBytes = truncate.DefaultMaxBytes
+	sessionSpec.OutputFileAfterLines = truncate.DefaultMaxLines
+
+	attachment := t.nativeShellAttachment(ctx, command, execution, options, bridge)
+	info, err := t.tasks.Start(ctx, sessionSpec, attachment)
 	if err != nil {
 		return nil, err
-	}
-	if execution.Command != command {
-		t.tasks.SetKind(info.ID, builtinSessionKind)
 	}
 	execution.BindID(info.ID)
 	return execution, nil
+}
+
+func bindBridgeEnv(ctx context.Context, bridge *CommandBridge, execution *coretool.Execution) string {
+	if bridge == nil || execution == nil {
+		return ""
+	}
+	ctxID := bridge.RegisterContext(ctx, execution)
+	execution.Env = bridge.Env(execution.Env, ctxID)
+	return ctxID
+}
+
+// resolveBinaryInEnv resolves a bare executable name against env's PATH (ignoring
+// the bridge shim directory) so proc.TTY honors session PATH additions such as
+// Git\usr\bin\sh.exe on Windows instead of relying on the host process's PATH.
+func resolveBinaryInEnv(binary string, env []string, skipDir string) string {
+	if binary == "" || strings.ContainsAny(binary, `/\`) {
+		return binary
+	}
+	pathVal, _ := coretool.LookupEnv(env, "PATH")
+	if pathVal == "" {
+		return binary
+	}
+	exts := []string{""}
+	if runtime.GOOS == "windows" {
+		pathext, _ := coretool.LookupEnv(env, "PATHEXT")
+		exts = windowsResolveExts(binary, pathext)
+	}
+	for _, dir := range filepath.SplitList(pathVal) {
+		if dir == "" {
+			continue
+		}
+		if skipDir != "" && (sameFilePath(dir, skipDir) || cleanDirEqual(dir, skipDir)) {
+			continue
+		}
+		for _, ext := range exts {
+			candidate := filepath.Join(dir, binary+ext)
+			info, err := os.Stat(candidate)
+			if err != nil || info.IsDir() {
+				continue
+			}
+			if runtime.GOOS != "windows" && info.Mode()&0o111 == 0 {
+				continue
+			}
+			return candidate
+		}
+	}
+	return binary
+}
+
+func windowsResolveExts(binary, pathext string) []string {
+	var pathExts []string
+	for _, ext := range strings.Split(pathext, ";") {
+		ext = strings.TrimSpace(ext)
+		if ext == "" {
+			continue
+		}
+		if !strings.HasPrefix(ext, ".") {
+			ext = "." + ext
+		}
+		pathExts = append(pathExts, ext)
+	}
+	if len(pathExts) == 0 {
+		pathExts = []string{".COM", ".EXE", ".BAT", ".CMD"}
+	}
+	if binExt := filepath.Ext(binary); binExt != "" {
+		for _, ext := range pathExts {
+			if strings.EqualFold(binExt, ext) {
+				return []string{""}
+			}
+		}
+		// Dotted binary names such as "python3.11" have a non-PATHEXT extension:
+		// try the literal name first, then append PATHEXT entries.
+		return append([]string{""}, pathExts...)
+	}
+	return pathExts
+}
+
+func cleanDirEqual(a, b string) bool {
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "windows" {
+		return strings.EqualFold(ca, cb)
+	}
+	return ca == cb
 }
 
 // procSpec is the registry-level half of a bash invocation: identity and
@@ -405,15 +650,93 @@ func procSpec(name, command string, timeout time.Duration) proc.Spec {
 	return proc.Spec{Name: name, Command: command, Timeout: timeout, StripANSI: true}
 }
 
-func (t *BashTool) resolve(name string) (*types.CommandSpec, bool) {
-	if t.registry == nil || name == "" {
-		return nil, false
-	}
-	return t.registry.Get(name)
+func isWindowsCommandMatch(shell ShellInfo) bool {
+	return runtime.GOOS == "windows" || shell.Kind == "cmd" || shell.Kind == "pwsh" || shell.Kind == "powershell"
 }
 
-// Tagging direct registered commands keeps tmux ls focused on terminal sessions.
-const builtinSessionKind = "builtin"
+func stripWindowsExeSuffix(name string) string {
+	if len(name) > 4 && strings.EqualFold(name[len(name)-4:], ".exe") {
+		return name[:len(name)-4]
+	}
+	return name
+}
+
+func (t *BashTool) isBridgeCommandForShell(name string, shell ShellInfo) bool {
+	if name == "" || strings.ContainsAny(name, `/\`) {
+		return false
+	}
+	winMatch := isWindowsCommandMatch(shell)
+	lookup := name
+	if winMatch {
+		lookup = stripWindowsExeSuffix(lookup)
+	}
+	if lookup == "" || isReservedShellName(lookup) {
+		return false
+	}
+	t.bridgeMu.Lock()
+	reg := t.registry
+	var hidden map[string]struct{}
+	if len(t.hiddenCommands) > 0 {
+		hidden = make(map[string]struct{}, len(t.hiddenCommands))
+		for k := range t.hiddenCommands {
+			hidden[k] = struct{}{}
+		}
+	}
+	t.bridgeMu.Unlock()
+	if reg == nil {
+		return false
+	}
+	if !winMatch {
+		if _, isHidden := hidden[lookup]; isHidden {
+			return false
+		}
+		return reg.Has(lookup)
+	}
+	for _, registered := range reg.Names() {
+		if !strings.EqualFold(registered, lookup) {
+			continue
+		}
+		if _, isHidden := hidden[registered]; isHidden {
+			return false
+		}
+		return !isReservedShellName(registered)
+	}
+	return false
+}
+
+func (t *BashTool) classifyTmuxControl(command string, shell ShellInfo) string {
+	if !t.isBridgeCommandForShell("tmux", shell) {
+		return ""
+	}
+	argv, ok := extractSimpleCommand(command, shell, true)
+	if !ok || len(argv) == 0 {
+		return ""
+	}
+	cmdName := argv[0]
+	if isWindowsCommandMatch(shell) {
+		if !strings.EqualFold(stripWindowsExeSuffix(cmdName), "tmux") {
+			return ""
+		}
+	} else if cmdName != "tmux" {
+		return ""
+	}
+	if len(argv) >= 2 && (argv[1] == "capture-pane" || argv[1] == "peek") && slices.Contains(argv[2:], "--full") {
+		return tmuxFullCaptureKind
+	}
+	return tmuxControlKind
+}
+
+// Session kinds tagged synchronously at start time for pure top-level tmux
+// control invocations so compound scripts never inherit control-command policy.
+const (
+	tmuxControlKind     = "tmux-control"
+	tmuxFullCaptureKind = "tmux-capture-full"
+	TmuxFullCaptureKind = tmuxFullCaptureKind
+)
+
+func isTmuxControlKind(kind string) bool {
+	return kind == tmuxControlKind || kind == tmuxFullCaptureKind
+}
 
 func joinedWriter(session, extra io.Writer) io.Writer {
 	if extra == nil || extra == session {
@@ -426,12 +749,9 @@ func (t *BashTool) waitOrBackground(execution *coretool.Execution, ctx context.C
 	done := t.tasks.Done(execution.ID)
 	var interrupt <-chan struct{}
 	if targetInbox != nil {
-		interrupt = targetInbox.InterruptSignal()
-	}
-	// Explicit tmux waits handle their target themselves. Do not background the
-	// short-lived command wrapper as well as the session it is waiting for.
-	if execution.Command == "tmux" {
-		interrupt = nil
+		if info, ok := t.tasks.Get(execution.ID); !ok || !isTmuxControlKind(info.Kind) {
+			interrupt = targetInbox.InterruptSignal()
+		}
 	}
 	var waitTimer *time.Timer
 	var waitDone <-chan time.Time
@@ -482,8 +802,8 @@ func (t *BashTool) collectResult(execution *coretool.Execution) *aop.ToolResult 
 	if info, ok := t.tasks.Get(execution.ID); ok && info.State != proc.StateRunning {
 		_ = execution.WaitProcessCompletion(context.Background())
 	}
-	fullCapture := execution != nil && execution.Command == "tmux" && len(execution.Args) >= 2 &&
-		(execution.Args[0] == "capture-pane" || execution.Args[0] == "peek") && contains(execution.Args[1:], "--full")
+	info, _ := t.tasks.Get(execution.ID)
+	fullCapture := info.Kind == tmuxFullCaptureKind
 	data, total, _ := t.tasks.SnapshotBytes(execution.ID, 0)
 	raw := strings.TrimRight(string(data), "\r\n")
 	truncateOptions := truncate.Options{}
@@ -503,7 +823,6 @@ func (t *BashTool) collectResult(execution *coretool.Execution) *aop.ToolResult 
 			startLine, r.TotalLines, r.TotalLines, truncate.FormatSize(r.OutputBytes), truncate.FormatSize(r.TotalBytes))
 	}
 	text += t.outputFileHint(execution.ID, execution.Dir)
-	info, _ := t.tasks.Get(execution.ID)
 	if info.Reason != "" {
 		text += fmt.Sprintf("\n[command stopped: %s]", info.Reason)
 	}
@@ -513,74 +832,6 @@ func (t *BashTool) collectResult(execution *coretool.Execution) *aop.ToolResult 
 	result := coretool.TextResult(text)
 	result.IsError = info.Reason != "" || (info.ExitStatus() != 0 && info.State != proc.StateRunning)
 	return result
-}
-
-func contains(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
-}
-
-// InvocationEnvSession / Turn / Call are the environment names a tool
-// subprocess reads to learn which invocation it belongs to. The control plane
-// attaches its own per-turn environment through ContextWithToolEnv; the call
-// identity is added here, at the tool boundary, because only this layer knows
-// operation.InvocationFromContext. A control plane's structured entry point is a
-// subprocess, so without these three values it can only prove which run spoke,
-// not which session/turn/call.
-const (
-	InvocationEnvSession = "CYBER_INVOCATION_SESSION"
-	InvocationEnvTurn    = "CYBER_INVOCATION_TURN"
-	InvocationEnvCall    = "CYBER_INVOCATION_CALL"
-)
-
-// invocationToolEnv adds the current call's correlation ids. Explicit per-call
-// options win over them, and a direct call with no invocation adds nothing: a
-// missing id must read as "not set", never as an empty string.
-func invocationToolEnv(inv operation.Invocation, overrides map[string]string) map[string]string {
-	if inv.SessionID == "" && inv.TurnID == "" && inv.CallID == "" {
-		return overrides
-	}
-	merged := make(map[string]string, len(overrides)+3)
-	if inv.SessionID != "" {
-		merged[InvocationEnvSession] = inv.SessionID
-	}
-	if inv.TurnID != "" {
-		merged[InvocationEnvTurn] = inv.TurnID
-	}
-	if inv.CallID != "" {
-		merged[InvocationEnvCall] = inv.CallID
-	}
-	// Explicit per-call options are the caller's own value; the invocation ids
-	// are a default, not an override.
-	for key, value := range overrides {
-		merged[key] = value
-	}
-	return merged
-}
-
-// mergeToolEnv layers the per-turn tool environment beneath explicit
-// per-invocation overrides: a caller that sets BashExecOptions.Env on purpose
-// still wins, so a control plane cannot silently shadow a value the caller
-// chose. It returns nil when there is nothing to add, keeping runEnv's map
-// allocation unchanged for every call without a tool environment.
-func mergeToolEnv(turnEnv []string, overrides map[string]string) map[string]string {
-	if len(turnEnv) == 0 {
-		return overrides
-	}
-	merged := make(map[string]string, len(turnEnv)+len(overrides))
-	for _, item := range turnEnv {
-		if key, value, ok := strings.Cut(item, "="); ok && key != "" {
-			merged[key] = value
-		}
-	}
-	for key, value := range overrides {
-		merged[key] = value
-	}
-	return merged
 }
 
 func (t *BashTool) runEnv(overrides map[string]string) []string {

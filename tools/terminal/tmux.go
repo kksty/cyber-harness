@@ -12,7 +12,6 @@ import (
 	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/core/truncate"
 	"github.com/chainreactors/utils/proc"
-	"mvdan.cc/sh/v3/syntax"
 )
 
 type tmuxCommand struct {
@@ -62,7 +61,7 @@ func (t *tmuxCommand) run(ctx context.Context, execution *coretool.Execution) (a
 		case "new", "new-session":
 			result, err = t.cmdNewSession(ctx, args[1:], execution)
 		case "ls", "list-sessions":
-			result, err = t.cmdListSessions()
+			result, err = t.cmdListSessions(execution.ID)
 		case "send", "send-keys":
 			result, err = t.cmdSendKeys(args[1:])
 		case "peek", "capture-pane":
@@ -85,11 +84,7 @@ func (t *tmuxCommand) run(ctx context.Context, execution *coretool.Execution) (a
 }
 
 func (t *tmuxCommand) cmdImplicitNewSession(ctx context.Context, args []string, parent *coretool.Execution) (string, error) {
-	cmdLine, err := sessionCommandLine(args)
-	if err != nil {
-		return "", err
-	}
-	execution, err := t.createSession(ctx, cmdLine, "", proc.DefaultTimeout, true, parent)
+	execution, err := t.createSession(ctx, args, "", proc.DefaultTimeout, true, parent)
 	if err != nil {
 		return "", err
 	}
@@ -133,10 +128,6 @@ func (t *tmuxCommand) cmdNewSession(ctx context.Context, args []string, parent *
 		return "", fmt.Errorf("tmux new-session: missing command")
 	}
 
-	cmdLine, err := sessionCommandLine(cmdParts)
-	if err != nil {
-		return "", err
-	}
 	timeout := proc.DefaultTimeout
 	if timeoutStr != "" {
 		d, err := time.ParseDuration(timeoutStr)
@@ -146,7 +137,7 @@ func (t *tmuxCommand) cmdNewSession(ctx context.Context, args []string, parent *
 		timeout = d
 	}
 
-	execution, err := t.createSession(ctx, cmdLine, name, timeout, detached, parent)
+	execution, err := t.createSession(ctx, cmdParts, name, timeout, detached, parent)
 	if err != nil {
 		return "", err
 	}
@@ -171,29 +162,34 @@ func (t *tmuxCommand) cmdNewSession(ctx context.Context, args []string, parent *
 	return output, nil
 }
 
-func sessionCommandLine(parts []string) (string, error) {
-	if len(parts) == 1 {
-		return parts[0], nil
+// sessionCommand resolves tmux new-session command parts into a display/shell
+// command line and an optional direct argv slice (for attaching interactive
+// external commands straight to a real PTY without an intermediate shell).
+func sessionCommand(shell ShellInfo, parts []string) (cmdLine string, directArgv []string) {
+	if len(parts) > 1 {
+		return quoteShellCommandLine(shell, parts[0], parts[1:]), append([]string(nil), parts...)
 	}
-	quoted := make([]string, len(parts))
-	for i, part := range parts {
-		value, err := syntax.Quote(part, syntax.LangBash)
-		if err != nil {
-			return "", fmt.Errorf("tmux command argument: %w", err)
-		}
-		quoted[i] = value
+	cmdLine = parts[0]
+	// Only attach directly to a PTY when the single string is a plain command
+	// with no unquoted shell operators, globs, or expansions.
+	if argv, ok := extractSimpleCommand(cmdLine, shell, false); ok {
+		directArgv = argv
 	}
-	return strings.Join(quoted, " "), nil
+	return cmdLine, directArgv
 }
 
 // createSession starts the session's command. A detached session outlives the
 // tool call that created it, so it hands its lifetime to the process manager;
 // a foreground session stays bound to the call, so canceling the call also
 // cancels the command.
-func (t *tmuxCommand) createSession(ctx context.Context, cmdLine, name string, timeout time.Duration, detached bool, parent *coretool.Execution) (*coretool.Execution, error) {
-	options := Options{Name: name, Timeout: timeout, TimeoutSet: true, interactive: true}
+func (t *tmuxCommand) createSession(ctx context.Context, cmdParts []string, name string, timeout time.Duration, detached bool, parent *coretool.Execution) (*coretool.Execution, error) {
+	cmdLine, directArgv := sessionCommand(t.bash.Shell(), cmdParts)
+	options := Options{Name: name, Timeout: timeout, TimeoutSet: true, interactive: true, argv: directArgv}
 	if parent != nil {
 		options.route = parent.Route
+		if parent.Dir != "" {
+			options.WorkDir = parent.Dir
+		}
 	}
 	execution, err := t.start(ctx, cmdLine, options)
 	if err != nil {
@@ -211,10 +207,10 @@ func (t *tmuxCommand) createSession(ctx context.Context, cmdLine, name string, t
 }
 
 // ls / list-sessions
-func (t *tmuxCommand) cmdListSessions() (string, error) {
+func (t *tmuxCommand) cmdListSessions(selfID string) (string, error) {
 	var items []proc.Info
 	for _, it := range t.manager.List() {
-		if it.Kind != builtinSessionKind {
+		if !isTmuxControlKind(it.Kind) && (selfID == "" || it.ID != selfID) {
 			items = append(items, it)
 		}
 	}
@@ -248,17 +244,30 @@ func (t *tmuxCommand) cmdSendKeys(args []string) (string, error) {
 	if len(rest) == 0 {
 		return "", fmt.Errorf("tmux send-keys: keys required")
 	}
+	info, ok := t.manager.Get(id)
+	if !ok {
+		return "", fmt.Errorf("no such session: %s", id)
+	}
+	if !info.State.Active() {
+		return "", fmt.Errorf("session %s already finished", id)
+	}
+	isTTY := info.Shape == proc.ShapeTTY
 	enter := byte('\n')
-	if info, ok := t.manager.Get(id); ok && info.Shape == proc.ShapeTTY {
+	if isTTY {
 		enter = '\r'
 	}
 
 	var buf strings.Builder
+	var interrupt bool
 	for _, key := range rest {
 		switch key {
 		case "Enter", "C-m":
 			buf.WriteByte(enter)
 		case "C-c":
+			if !isTTY {
+				interrupt = true
+				continue
+			}
 			buf.WriteByte(0x03)
 		case "C-d":
 			buf.WriteByte(0x04)
@@ -278,8 +287,16 @@ func (t *tmuxCommand) cmdSendKeys(args []string) (string, error) {
 	}
 
 	data := buf.String()
-	if err := t.manager.Write(id, []byte(data)); err != nil {
-		return "", err
+	if len(data) > 0 {
+		if err := t.manager.Write(id, []byte(data)); err != nil {
+			return "", err
+		}
+	}
+	if interrupt {
+		if err := t.manager.Stop(id, proc.StopOptions{From: proc.SigInterrupt, Reason: "interrupted by C-c"}); err != nil {
+			return "", err
+		}
+		return fmt.Sprintf("sent C-c to %s", id), nil
 	}
 	return fmt.Sprintf("sent %d bytes to %s", len(data), id), nil
 }

@@ -9,12 +9,15 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
-	"github.com/chainreactors/cyber/core/operation"
 	coretool "github.com/chainreactors/cyber/core/tool"
+	"github.com/chainreactors/cyber/tools/headless"
+	"github.com/chainreactors/cyber/tools/toolargs"
 	"github.com/go-rod/rod/lib/launcher"
 )
 
@@ -197,8 +200,9 @@ func TestExecute_UnknownSubcommand(t *testing.T) {
 }
 
 func TestResolvePath_Absolute(t *testing.T) {
+	cmd := New(t.TempDir())
 	absolute := filepath.Join(t.TempDir(), "abs", "path.png")
-	got := resolvePath(t.Context(), t.TempDir(), absolute)
+	got := cmd.resolveExecPath(context.Background(), absolute)
 	if got != absolute {
 		t.Fatalf("expected %q, got %q", absolute, got)
 	}
@@ -206,23 +210,180 @@ func TestResolvePath_Absolute(t *testing.T) {
 
 func TestResolvePath_Relative(t *testing.T) {
 	workDir := t.TempDir()
+	cmd := New(workDir)
 	want := filepath.Join(workDir, "file.png")
-	got := resolvePath(t.Context(), workDir, "file.png")
+	got := cmd.resolveExecPath(context.Background(), "file.png")
 	if got != want {
 		t.Fatalf("expected %q, got %q", want, got)
 	}
+
+	execDir := t.TempDir()
+	ctx := withExecIO(context.Background(), playwrightExecIO{workDir: execDir})
+	wantExec := filepath.Join(execDir, "file.png")
+	if gotExec := cmd.resolveExecPath(ctx, "file.png"); gotExec != wantExec {
+		t.Fatalf("execution.Dir override: expected %q, got %q", wantExec, gotExec)
+	}
 }
 
-// A per-session workspace wins over the command's agent-level directory, so a
-// screenshot written as `shot.png` lands in the run's case directory (Saker
-// fork patch 4).
-func TestResolvePath_SessionWorkDir(t *testing.T) {
-	base := t.TempDir()
-	session := t.TempDir()
-	ctx := operation.ContextWithInvocation(t.Context(), operation.Invocation{WorkDir: session})
-	got := resolvePath(ctx, base, "shot.png")
-	if want := filepath.Join(session, "shot.png"); got != want {
-		t.Fatalf("expected %q, got %q", want, got)
+func TestPlaywrightExecutionDirAndFDAllowlist(t *testing.T) {
+	baseDir := t.TempDir()
+	execDir := t.TempDir()
+	cmd := New(baseDir)
+
+	// Relative record --save and writeFile honor execution.Dir over cmd.workDir.
+	cmd.initSessions()
+	rec := &recorder{}
+	rec.record(RecordedAction{Action: headless.ActionNavigate, Args: map[string]string{"url": "https://example.com"}})
+	cmd.sessions["s1"] = &Session{Name: "s1", rec: rec}
+
+	var stdout bytes.Buffer
+	if _, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"record", "s1", "--save", "nested/poc.yaml"},
+		Dir:    execDir,
+		Stdout: &stdout,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("record --save: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(execDir, "nested", "poc.yaml")); err != nil {
+		t.Fatalf("expected template written under execution.Dir: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(baseDir, "nested", "poc.yaml")); !os.IsNotExist(err) {
+		t.Fatalf("template unexpectedly written under baseDir: err=%v", err)
+	}
+
+	// Stream output ("-") routes to execution.Stdout without creating a literal "-" file.
+	stdout.Reset()
+	if _, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"record", "s1", "--save", "-"},
+		Dir:    execDir,
+		Stdout: &stdout,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("record --save -: %v", err)
+	}
+	if !strings.Contains(stdout.String(), "recorded-template") {
+		t.Fatalf("expected recorded YAML on execution.Stdout, got %q", stdout.String())
+	}
+	if _, err := os.Stat(filepath.Join(execDir, "-")); !os.IsNotExist(err) {
+		t.Fatalf("record --save - unexpectedly created literal '-' file")
+	}
+
+	if runtime.GOOS == "windows" {
+		return
+	}
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("os.Pipe: %v", err)
+	}
+	defer r.Close()
+	defer w.Close()
+
+	fdPath := fmt.Sprintf("/dev/fd/%d", r.Fd())
+	fdLink := filepath.Join(execDir, "fd-link")
+	if err := os.Symlink(fdPath, fdLink); err != nil {
+		t.Fatalf("os.Symlink: %v", err)
+	}
+
+	guarded := toolargs.WithHostBridge(context.Background())
+
+	// Unforwarded FDs and symlinks to them must be rejected across all file paths.
+	cases := [][]string{
+		{"screenshot", "https://example.com", "--output", fdPath},
+		{"screenshot", "https://example.com", "--output", "fd-link"},
+		{"screenshot", "s1", "--output", "fd-link"},
+		{"pdf", "https://example.com", "--output", "fd-link"},
+		{"open", "https://example.com", "--load-storage", "fd-link"},
+		{"open", "https://example.com", "--save-storage", "fd-link"},
+		{"open", "https://example.com", "--save-har", "fd-link"},
+		{"record", "s1", "--save", "fd-link"},
+		{"template", "fd-link", "https://example.com"},
+		{"set-input-files", "s1", "input[type=file]", "fd-link"},
+	}
+	for _, argv := range cases {
+		_, runErr := cmd.Run(guarded, &coretool.Execution{
+			Args:   argv,
+			Dir:    execDir,
+			Stdout: io.Discard,
+			Stderr: io.Discard,
+		})
+		if runErr == nil || !strings.Contains(runErr.Error(), "not forwarded") {
+			t.Fatalf("playwright %v err = %v, want unforwarded FD rejection", argv, runErr)
+		}
+	}
+
+	// Dual-stdout conflict on open and close must be rejected cleanly.
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"open", "https://example.com", "--save-storage", "-", "--save-har", "-"},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil || !strings.Contains(err.Error(), "stdout") {
+		t.Fatalf("open dual stdout err = %v, want stdout conflict", err)
+	}
+	// Close write failure preserves the session instead of dropping it.
+	badDir := filepath.Join(execDir, "not-a-dir")
+	if err := os.WriteFile(badDir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd.sessionsMu.Lock()
+	cmd.sessions["s_keep"] = &Session{Name: "s_keep", networkRecorder: &networkRecorder{}}
+	cmd.sessionsMu.Unlock()
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"close", "s_keep", "--save-har", filepath.Join(badDir, "out.har")},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err == nil {
+		t.Fatal("close with unwritable HAR path succeeded unexpectedly")
+	}
+	cmd.sessionsMu.Lock()
+	_, stillPresent := cmd.sessions["s_keep"]
+	cmd.sessionsMu.Unlock()
+	if !stillPresent {
+		t.Fatal("session was deleted despite save-har write failure")
+	}
+
+	// Retry after write failure must still work (closing flag cleared on error).
+	harOK := filepath.Join(execDir, "ok.har")
+	if _, err := cmd.Run(guarded, &coretool.Execution{
+		Args:   []string{"close", "s_keep", "--save-har", harOK},
+		Dir:    execDir,
+		Stdout: io.Discard,
+		Stderr: io.Discard,
+	}); err != nil {
+		t.Fatalf("retry close after write failure failed: %v", err)
+	}
+
+	// Concurrent close calls on the same session must serialize cleanly with
+	// exactly one success and zero data races.
+	cmd.sessionsMu.Lock()
+	cmd.sessions["s_race"] = &Session{Name: "s_race", networkRecorder: &networkRecorder{}}
+	cmd.sessionsMu.Unlock()
+	var wg sync.WaitGroup
+	errs := make([]error, 4)
+	for i := range errs {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			_, errs[idx] = cmd.Run(guarded, &coretool.Execution{
+				Args:   []string{"close", "s_race", "--save-har", filepath.Join(execDir, fmt.Sprintf("race-%d.har", idx))},
+				Dir:    execDir,
+				Stdout: io.Discard,
+				Stderr: io.Discard,
+			})
+		}(i)
+	}
+	wg.Wait()
+	succeeded := 0
+	for _, e := range errs {
+		if e == nil {
+			succeeded++
+		}
+	}
+	if succeeded != 1 {
+		t.Fatalf("concurrent close succeeded %d times, want 1 (errs=%v)", succeeded, errs)
 	}
 }
 
@@ -581,6 +742,71 @@ func TestIntegration_DiscoverKatanaHooks(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Fatalf("discover output missing %q:\n%s", want, out)
 		}
+	}
+}
+
+func TestExecute_HelpFlags(t *testing.T) {
+	cmd := New(t.TempDir())
+	want := cmd.Usage() + "\n"
+
+	for _, args := range [][]string{
+		{"--help"},
+		{"-h"},
+		{"help"},
+		{"open", "--help"},
+		{"open", "-h"},
+		{"screenshot", "--help"},
+		{"-s", "s1", "open", "--help"},
+	} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			var stdout, stderr bytes.Buffer
+			_, err := cmd.Run(context.Background(), &coretool.Execution{Args: args, Stdout: &stdout, Stderr: &stderr})
+			if err != nil {
+				t.Fatalf("Run(%v) error = %v", args, err)
+			}
+			if stdout.String() != want {
+				t.Fatalf("Run(%v) stdout mismatch", args)
+			}
+			if stderr.Len() != 0 {
+				t.Fatalf("Run(%v) stderr = %q, want empty", args, stderr.String())
+			}
+		})
+	}
+
+	var out bytes.Buffer
+	_, err := cmd.Run(context.Background(), &coretool.Execution{
+		Args:   []string{"evaluate", "--script", "-h"},
+		Stdout: &out,
+		Stderr: &out,
+	})
+	if err == nil || !strings.Contains(err.Error(), "URL is required") {
+		t.Fatalf("evaluate --script -h error = %v, want URL is required", err)
+	}
+}
+
+func TestIntegration_GotoAndOpenReportLandedURL(t *testing.T) {
+	skipIfNoBrowser(t)
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, "/landed", http.StatusFound)
+	})
+	mux.HandleFunc("/landed", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/html")
+		fmt.Fprint(w, `<!DOCTYPE html><html><head><title>Landed</title></head><body><main>Redirect landed content</main></body></html>`)
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cmd := New(t.TempDir())
+	defer cmd.Close()
+
+	want := "URL: " + srv.URL + "/landed\n"
+	if out := execString(t, cmd, context.Background(), []string{"goto", srv.URL + "/"}); !strings.Contains(out, want) {
+		t.Fatalf("goto output missing %q:\n%s", want, out)
+	}
+	if out := execString(t, cmd, context.Background(), []string{"open", srv.URL + "/", "--session", "landed", "--timeout", "10"}); !strings.Contains(out, want) {
+		t.Fatalf("open output missing %q:\n%s", want, out)
 	}
 }
 

@@ -31,23 +31,14 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 	if registry != nil && !strings.ContainsAny(name, `/\`) && registry.Has(name) {
 		return registry.Run(ctx, argv, parent)
 	}
-	// A complete environment is already resolved (the interpreter exports one)
-	// and must not inherit the host's variables again; otherwise Env is an
-	// override list on top of os.Environ.
 	env := append([]string{}, parent.Env...)
 	if !parent.EnvComplete {
-		env = mergeCommandEnvironment(os.Environ(), parent.Env)
+		env = MergeEnv(os.Environ(), parent.Env)
 	}
-	resolved := name
-	if mapped, ok := posixDrivePath(name); ok {
-		resolved = mapped
-	}
-	path, err := interp.LookPathDir(parent.Dir, expand.ListEnviron(env...), resolved)
+	path, err := interp.LookPathDir(parent.Dir, expand.ListEnviron(env...), name)
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", name, exec.ErrNotFound)
 	}
-	// #nosec G702 -- Running the expanded argv of a tool call is this function's contract: the model decides
-	// which external binary and which arguments to run, and there is no shell between argv and exec here.
 	cmd := exec.Command(path, argv[1:]...)
 	cmd.Dir = parent.Dir
 	cmd.Env = env
@@ -61,51 +52,43 @@ func RunCommand(ctx context.Context, registry CommandExecutor, argv []string, pa
 	return nil, nil
 }
 
-// posixDrivePath converts an MSYS-style absolute path (/c/Windows/System32/
-// curl.exe) into its native form (C:\Windows\System32\curl.exe).
-//
-// The embedded shell keeps POSIX syntax while external programs are native, so
-// a model that types an absolute POSIX path for an executable got
-// "executable file not found" even though the file was right there (observed on
-// 2026-11-20: CURL=/c/WINDOWS/system32/curl.exe). Only the program name is
-// translated — ordinary arguments keep whatever spelling the caller used, so
-// this cannot rewrite a URL or a data value.
-func posixDrivePath(p string) (string, bool) {
-	if runtime.GOOS != "windows" || len(p) < 3 || p[0] != '/' || p[2] != '/' {
-		return "", false
-	}
-	drive := p[1]
-	if !(drive >= 'a' && drive <= 'z') && !(drive >= 'A' && drive <= 'Z') {
-		return "", false
-	}
-	rest := strings.ReplaceAll(p[3:], "/", `\`)
-	return strings.ToUpper(string(drive)) + `:\` + rest, true
-}
-
-func mergeCommandEnvironment(base, overrides []string) []string {
-	if len(overrides) == 0 {
-		return base
-	}
-	values := make(map[string]string, len(overrides))
-	for _, item := range overrides {
-		if key, value, ok := strings.Cut(item, "="); ok {
-			values[environmentKey(key)] = value
-		}
-	}
-	out := make([]string, 0, len(base)+len(overrides))
-	for _, item := range base {
-		key, _, ok := strings.Cut(item, "=")
-		if _, replaced := values[environmentKey(key)]; ok && replaced {
-			continue
-		}
-		out = append(out, item)
-	}
-	return append(out, overrides...)
-}
-
-func environmentKey(key string) string {
+// EnvKey normalizes an environment variable name for the host OS.
+func EnvKey(key string) string {
 	if runtime.GOOS == "windows" {
 		return strings.ToUpper(key)
 	}
 	return key
+}
+
+// MergeEnv merges base and overrides while deduplicating keys (last value wins).
+func MergeEnv(base, overrides []string) []string {
+	out := make([]string, 0, len(base)+len(overrides))
+	index := make(map[string]int, len(base)+len(overrides))
+	for _, list := range [][]string{base, overrides} {
+		for _, kv := range list {
+			k, _, ok := strings.Cut(kv, "=")
+			if !ok {
+				continue
+			}
+			ek := EnvKey(k)
+			if i, exists := index[ek]; exists {
+				out[i] = kv
+				continue
+			}
+			index[ek] = len(out)
+			out = append(out, kv)
+		}
+	}
+	return out
+}
+
+// LookupEnv returns the last value for key in env, matching OS key casing rules.
+func LookupEnv(env []string, key string) (string, bool) {
+	target := EnvKey(key)
+	for i := len(env) - 1; i >= 0; i-- {
+		if k, v, ok := strings.Cut(env[i], "="); ok && EnvKey(k) == target {
+			return v, true
+		}
+	}
+	return "", false
 }

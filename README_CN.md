@@ -112,20 +112,21 @@ git submodule update --init --recursive
 | 命令 | 产物 | 能力 | 是否需要前端 |
 | --- | --- | --- | --- |
 | `make` / `make standard` | `bin/cyber-scan` | Agent、核心扫描器、代理、Skills 和 IOA | 否 |
-| `make full` / `make web-build` | `bin/cyber-harness` | 包含 Web 的主程序，管理同级执行节点 | 是 |
+| `make full` | `bin/cyber-harness` | 包含 Web 的主程序，管理同级执行节点 | 是 |
 | `make audit` | `bin/cyber-audit` | 源码与二进制审计，从独立的 `cmd/audit` 模块构建 | 否 |
 | `make agent` | `bin/agent` | 本地 Agent、文件、终端、Skills 和本地子 Agent | 否 |
 | `make all` | `bin/cyber-scan`、`bin/agent` 与 `bin/cyber-harness` | 扫描节点、最小 Agent 与主程序 | 是 |
 
-需要前端的目标还需 Node.js/npm（CI 使用 Node.js 22）。首次构建前安装前端依赖：
+需要前端的目标还需 Node.js/npm（CI 使用 Node.js 22）。首次构建前安装前端依赖。前端会类型检查 `web/frontend/cyber-ui` 子模块的源码，其依赖属于独立的 pnpm workspace，由 Corepack 运行该 workspace 锁定的 pnpm 版本（Node.js 25 起不再自带 Corepack，需先 `npm install -g corepack`）：
 
 ```sh
 npm --prefix web/frontend ci
+(cd web/frontend/cyber-ui && corepack pnpm install --frozen-lockfile)
 make
 make full
 ```
 
-上述目标均使用 `CGO_ENABLED=0`。`make full` 与 `make web-build` 构建包含 Web 的主程序 `cyber-harness`，`make web` 还会启动它。`cyber-scan`、RE 和 audit 是同级执行产品，当前仓库已有扫描与审计节点。构建标签维护在 [editions.env](editions.env)，执行步骤见 [Makefile](Makefile)。原生录屏通过 `make record` 为扫描节点增加，需要 CGO 与录屏 SDK，详见[录屏构建](docs/record.md)。
+上述目标均使用 `CGO_ENABLED=0`。`make full` 构建包含 Web 的主程序 `cyber-harness`，`make web` 还会启动它。`cyber-scan`、RE 和 audit 是同级执行产品，当前仓库已有扫描与审计节点。构建标签维护在 [editions.env](editions.env)，执行步骤见 [Makefile](Makefile)。原生录屏通过 `make record` 为扫描节点增加，需要 CGO 与录屏 SDK，详见[录屏构建](docs/record.md)。
 
 ### 构建最小本地 Agent
 

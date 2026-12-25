@@ -3,6 +3,7 @@ package neutron
 import (
 	"context"
 	"errors"
+	"fmt"
 	"sort"
 	"strings"
 	"sync"
@@ -11,13 +12,15 @@ import (
 	"github.com/chainreactors/cyber/core/telemetry"
 	scanengine "github.com/chainreactors/cyber/tools/scan/engine"
 	"github.com/chainreactors/neutron/common"
+	"github.com/chainreactors/neutron/operators"
+	"github.com/chainreactors/neutron/protocols"
 	"github.com/chainreactors/neutron/templates"
 	sdkneutron "github.com/chainreactors/sdk/neutron"
 	"github.com/chainreactors/sdk/pkg/association"
+	sdktypes "github.com/chainreactors/sdk/pkg/types"
 )
 
 type options struct {
-	Target              string
 	Templates           []*templates.Template
 	RestrictToTemplates bool
 	Fingers             []string
@@ -28,75 +31,126 @@ type options struct {
 	IDs                 []string
 	ExcludeIDs          []string
 	MaxPerFinger        int
-	Concurrency         int
-	RateLimit           int
 	TemplateList        bool
-	Debug               bool
 }
 
-func neutronExecuteStream(ctx context.Context, engine *sdkneutron.Engine, index *association.Index, opts options) (_ <-chan *sdkneutron.ExecuteResult, err error) {
+type neutronExecutionItem struct {
+	Template         *templates.Template
+	OperatorResult   *operators.Result
+	Request          string
+	Response         string
+	Extracted        bool
+	Extracts         []string
+	ProtocolComplete bool
+	Err              error
+}
+
+func (r *neutronExecutionItem) Error() error {
+	if r == nil {
+		return nil
+	}
+	return r.Err
+}
+
+func (r *neutronExecutionItem) Matched() bool {
+	return r != nil && r.Err == nil && r.OperatorResult != nil && r.OperatorResult.Matched
+}
+
+func (r *neutronExecutionItem) TemplateResult(target string) *sdktypes.TemplateResult {
+	if r == nil {
+		return nil
+	}
+	tr := &sdktypes.TemplateResult{
+		Target:   target,
+		Matched:  r.Matched(),
+		Request:  r.Request,
+		Response: r.Response,
+	}
+	if tmpl := r.Template; tmpl != nil {
+		tr.TemplateID = tmpl.Id
+		tr.TemplateName = tmpl.Info.Name
+		tr.Severity = tmpl.Info.Severity
+		tr.Description = tmpl.Info.Description
+		tr.References = tmpl.Info.Reference
+		tr.Tags = tmpl.Info.Tags
+		tr.Classification = tmpl.Info.Classification
+	}
+	if op := r.OperatorResult; op != nil {
+		tr.Events = op.Events
+		tr.PayloadValues = op.PayloadValues
+		if op.Request != "" {
+			tr.Request = op.Request
+		}
+		if op.Response != "" {
+			tr.Response = op.Response
+		}
+	}
+	return tr
+}
+
+func neutronExecuteStream(ctx context.Context, engine *sdkneutron.Engine, target string, selected []*templates.Template, concurrency, rateLimit int, debug bool) (<-chan *neutronExecutionItem, error) {
 	if engine == nil {
 		return nil, errors.New("neutron engine is not available")
 	}
+	if strings.TrimSpace(target) == "" {
+		return nil, errors.New("target cannot be empty")
+	}
 
-	if opts.Debug {
+	if debug {
 		common.NeutronLog = telemetry.EnableLogsDebug()
 	} else {
 		common.NeutronLog = telemetry.GlobalLogs()
 	}
-	selected, filtered := selectNeutronTemplates(engine, index, opts)
-	if filtered {
-		if len(selected) == 0 {
-			return nil, scanengine.ErrNoNeutronTemplates
-		}
-	}
 	if len(selected) == 0 {
-		selected = nonNilSortedTemplates(engine.Get())
-	}
-	if len(selected) == 0 {
-		out := make(chan *sdkneutron.ExecuteResult)
+		out := make(chan *neutronExecutionItem)
 		close(out)
 		return out, nil
 	}
 
-	if opts.Concurrency > 1 {
-		return neutronExecuteTemplatesConcurrent(ctx, engine, opts.Target, selected, opts.Concurrency, opts.RateLimit), nil
+	if concurrency > 1 {
+		return neutronExecuteTemplatesConcurrent(ctx, engine, target, selected, concurrency, rateLimit), nil
 	}
 
-	task := sdkneutron.NewExecuteTask(opts.Target)
-	task.Templates = selected
-	resultCh, err := engine.Execute(sdkneutron.NewContext().WithContext(ctx), task)
-	if err != nil {
-		return nil, err
+	if cap := engine.Capacity(); cap != nil {
+		if err := cap.Acquire(ctx, 1); err != nil {
+			return nil, err
+		}
 	}
 
-	out := make(chan *sdkneutron.ExecuteResult)
+	out := make(chan *neutronExecutionItem)
 	go func() {
 		defer telemetry.SDKGoRecover("neutron")
 		defer close(out)
-		for result := range resultCh {
-			execResult, ok := result.(*sdkneutron.ExecuteResult)
-			if !ok {
+		if cap := engine.Capacity(); cap != nil {
+			defer cap.Release(1)
+		}
+		for _, tmpl := range selected {
+			if ctx.Err() != nil {
+				return
+			}
+			item := executeTracedTemplate(ctx, tmpl, target)
+			if item == nil {
 				continue
 			}
+			scanengine.ObserveNeutronTemplate(ctx, target, item.Template, item.Matched(), item.Err)
 			select {
-			case out <- execResult:
+			case out <- item:
 			case <-ctx.Done():
-				// Cancellation does not release the caller before upstream drains.
+				return
 			}
 		}
 	}()
 	return out, nil
 }
 
-func neutronExecuteTemplatesConcurrent(ctx context.Context, engine *sdkneutron.Engine, target string, selected []*templates.Template, concurrency, rateLimit int) <-chan *sdkneutron.ExecuteResult {
+func neutronExecuteTemplatesConcurrent(ctx context.Context, engine *sdkneutron.Engine, target string, selected []*templates.Template, concurrency, rateLimit int) <-chan *neutronExecutionItem {
 	if concurrency <= 0 {
 		concurrency = 1
 	}
 	if concurrency > len(selected) {
 		concurrency = len(selected)
 	}
-	out := make(chan *sdkneutron.ExecuteResult)
+	out := make(chan *neutronExecutionItem)
 	jobs := make(chan *templates.Template)
 
 	var limiter <-chan time.Time
@@ -127,25 +181,26 @@ func neutronExecuteTemplatesConcurrent(ctx context.Context, engine *sdkneutron.E
 						select {
 						case <-limiter:
 						case <-ctx.Done():
-							// Keep draining the SDK stream.
+							return
 						}
 					}
-					task := sdkneutron.NewExecuteTask(target)
-					task.Templates = []*templates.Template{tmpl}
-					resultCh, err := engine.Execute(sdkneutron.NewContext().WithContext(ctx), task)
-					if err != nil {
+					if cap := engine.Capacity(); cap != nil {
+						if err := cap.Acquire(ctx, 1); err != nil {
+							return
+						}
+					}
+					item := executeTracedTemplate(ctx, tmpl, target)
+					if cap := engine.Capacity(); cap != nil {
+						cap.Release(1)
+					}
+					if item == nil {
 						continue
 					}
-					for result := range resultCh {
-						execResult, ok := result.(*sdkneutron.ExecuteResult)
-						if !ok {
-							continue
-						}
-						select {
-						case out <- execResult:
-						case <-ctx.Done():
-							// Keep draining the SDK stream.
-						}
+					scanengine.ObserveNeutronTemplate(ctx, target, item.Template, item.Matched(), item.Err)
+					select {
+					case out <- item:
+					case <-ctx.Done():
+						return
 					}
 				}
 			}()
@@ -166,7 +221,146 @@ func neutronExecuteTemplatesConcurrent(ctx context.Context, engine *sdkneutron.E
 	return out
 }
 
+func executeTracedTemplate(ctx context.Context, tmpl *templates.Template, target string) *neutronExecutionItem {
+	if tmpl == nil {
+		return nil
+	}
+	if tmpl.Executor == nil {
+		if err := tmpl.Compile(nil); err != nil {
+			return &neutronExecutionItem{Template: tmpl, Err: err}
+		}
+	}
+	if execOpts := tmpl.Executor.Options(); execOpts != nil && execOpts.Options != nil && execOpts.Options.Opsec && tmpl.Opsec {
+		return nil
+	}
+	scanCtx := protocols.NewScanContext(target, nil)
+	scanCtx.Context = ctx
+	scanCtx.TraceAll = true
+
+	var (
+		lastRequest        string
+		lastResponse       string
+		lastProbeErr       string
+		completedCallbacks int
+	)
+	scanCtx.OnResult = func(ev *protocols.InternalWrappedEvent) {
+		if ev == nil {
+			return
+		}
+		opHit := ev.OperatorsResult != nil && (ev.OperatorsResult.Matched || ev.OperatorsResult.Extracted)
+		if !opHit && ev.InternalEvent != nil {
+			if probeStatus, hasProbeStatus := ev.InternalEvent["probe_status"].(bool); hasProbeStatus && !probeStatus {
+				if errText := eventStringValue(ev.InternalEvent["error"]); errText != "" {
+					lastProbeErr = errText
+				}
+				return
+			}
+		}
+		completedCallbacks++
+		if ev.InternalEvent != nil {
+			if reqText := eventStringValue(ev.InternalEvent["request"]); reqText != "" {
+				lastRequest = reqText
+			}
+			if respText := eventStringValue(ev.InternalEvent["response"]); respText != "" {
+				lastResponse = respText
+			}
+		}
+	}
+
+	opResult, execErr := executeTemplateExecutorSafely(tmpl, scanCtx)
+	if errors.Is(execErr, protocols.OpsecError) {
+		return nil
+	}
+	matched := execErr == nil && opResult != nil && opResult.Matched
+	var extracts []string
+	extracted := false
+	if execErr == nil && opResult != nil {
+		extracts = opResult.OutputExtracts()
+		extracted = opResult.Extracted || len(extracts) > 0
+	}
+	nonHTTP := isNonHTTPTemplate(tmpl)
+	if execErr == nil && !matched && !extracted && completedCallbacks == 0 {
+		if lastProbeErr != "" {
+			execErr = errors.New(lastProbeErr)
+		} else if nonHTTP {
+			execErr = errors.New("network probe completed zero exchanges")
+		}
+	}
+
+	reqText := lastRequest
+	respText := lastResponse
+	if opResult != nil {
+		if opResult.Request != "" {
+			reqText = opResult.Request
+		}
+		if opResult.Response != "" {
+			respText = opResult.Response
+		}
+	}
+
+	return &neutronExecutionItem{
+		Template:         tmpl,
+		OperatorResult:   opResult,
+		Request:          reqText,
+		Response:         respText,
+		Extracted:        extracted,
+		Extracts:         extracts,
+		ProtocolComplete: nonHTTP && execErr == nil && completedCallbacks > 0,
+		Err:              execErr,
+	}
+}
+
+func executeTemplateExecutorSafely(tmpl *templates.Template, scanCtx *protocols.ScanContext) (result *operators.Result, err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			result = nil
+			err = fmt.Errorf("template execution panic: %v", r)
+		}
+	}()
+	return tmpl.Executor.Execute(scanCtx)
+}
+
+func isNonHTTPTemplate(tmpl *templates.Template) bool {
+	if tmpl == nil || len(tmpl.GetRequests()) > 0 {
+		return false
+	}
+	return len(tmpl.RequestsNetwork) > 0 || len(tmpl.RequestsTCP) > 0 || len(tmpl.RequestsUDP) > 0 || len(tmpl.RequestsSSL) > 0 || len(tmpl.RequestsTLS) > 0
+}
+
+func eventStringValue(v any) string {
+	switch s := v.(type) {
+	case string:
+		return s
+	case []byte:
+		return string(s)
+	default:
+		return ""
+	}
+}
+
 func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index, opts options) ([]*templates.Template, bool) {
+	if engine == nil {
+		if len(opts.Templates) == 0 && !opts.RestrictToTemplates && len(opts.Fingers) == 0 && len(opts.Tags) == 0 &&
+			len(opts.ExcludeTags) == 0 && len(opts.Severities) == 0 && len(opts.ExcludeSeverities) == 0 &&
+			len(opts.IDs) == 0 && len(opts.ExcludeIDs) == 0 {
+			return nil, false
+		}
+		return nil, true
+	}
+	base := engine.Get()
+	if opts.RestrictToTemplates {
+		base = opts.Templates
+	} else if len(opts.Templates) > 0 {
+		base = append(append([]*templates.Template(nil), base...), opts.Templates...)
+	}
+	var allowedByFinger map[string]struct{}
+	if len(opts.Fingers) > 0 {
+		allowedByFinger = scanengine.FingerAllowedIDs(index, opts.Fingers, opts.MaxPerFinger)
+	}
+	return selectNeutronTemplatesFrom(base, allowedByFinger, opts)
+}
+
+func selectNeutronTemplatesFrom(base []*templates.Template, allowedByFinger map[string]struct{}, opts options) ([]*templates.Template, bool) {
 	hasFingerFilter := len(opts.Fingers) > 0
 	hasTagFilter := len(opts.Tags) > 0
 	hasExcludeTagFilter := len(opts.ExcludeTags) > 0
@@ -175,25 +369,8 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 	hasIDFilter := len(opts.IDs) > 0
 	hasExcludeIDFilter := len(opts.ExcludeIDs) > 0
 	hasExplicitTemplates := len(opts.Templates) > 0 || opts.RestrictToTemplates
-	if !hasExplicitTemplates && !hasFingerFilter && !hasTagFilter && !hasExcludeTagFilter && !hasSeverityFilter && !hasExcludeSeverityFilter && !hasIDFilter && !hasExcludeIDFilter {
-		return nil, false
-	}
-	if engine == nil {
-		return nil, true
-	}
-
-	base := engine.Get()
-	if opts.RestrictToTemplates {
-		base = opts.Templates
-	} else if len(opts.Templates) > 0 {
-		base = append(append([]*templates.Template(nil), base...), opts.Templates...)
-	}
-
-	allowedByFinger := map[string]struct{}{}
+	filtered := hasExplicitTemplates || hasFingerFilter || hasTagFilter || hasExcludeTagFilter || hasSeverityFilter || hasExcludeSeverityFilter || hasIDFilter || hasExcludeIDFilter
 	allowedFingers := stringSet(opts.Fingers)
-	if hasFingerFilter {
-		allowedByFinger = scanengine.FingerAllowedIDs(index, opts.Fingers, opts.MaxPerFinger)
-	}
 
 	allowedTags := stringSet(opts.Tags)
 	excludedTags := stringSet(opts.ExcludeTags)
@@ -202,8 +379,9 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 	allowedIDs := stringSet(opts.IDs)
 	excludedIDs := stringSet(opts.ExcludeIDs)
 
-	selected := make([]*templates.Template, 0)
-	seen := make(map[string]struct{})
+	selected := make([]*templates.Template, 0, len(base))
+	seen := make(map[string]struct{}, len(base))
+	skippedFingerBound := false
 	for _, tmpl := range base {
 		if tmpl == nil {
 			continue
@@ -221,6 +399,7 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 			// nginx 200). Skip unless the user explicitly selects by --id.
 			// The scan pipeline always provides --finger from gogo/spray
 			// fingerprint results, so this only affects the neutron CLI path.
+			skippedFingerBound = true
 			continue
 		}
 		if hasTagFilter && !templateHasAnyTag(tmpl, allowedTags) {
@@ -263,7 +442,7 @@ func selectNeutronTemplates(engine *sdkneutron.Engine, index *association.Index,
 		selected = append(selected, tmpl)
 	}
 	sortTemplates(selected)
-	return selected, true
+	return selected, filtered || skippedFingerBound
 }
 
 func templateHasAnyTag(tmpl *templates.Template, tags map[string]struct{}) bool {

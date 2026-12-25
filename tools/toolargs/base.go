@@ -11,6 +11,7 @@ import (
 	toolpb "github.com/chainreactors/cyber/aop/tool"
 	"github.com/chainreactors/cyber/core/operation"
 	"github.com/chainreactors/cyber/core/telemetry"
+	coretool "github.com/chainreactors/cyber/core/tool"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/timestamppb"
 )
@@ -25,13 +26,21 @@ type Base struct {
 func (b *Base) SetWorkDir(dir string) { b.WorkDir = dir }
 func (b *Base) SetProxy(proxy string) { b.Proxy = proxy }
 
-// ExecutionDir returns the directory of one invocation. Command declarations
-// are shared, so WorkDir is only the fallback for executions without one.
-func (b *Base) ExecutionDir(dir string) string {
+// ExecutionDir returns the directory of one invocation, checking the explicit
+// execution directory, then the operation context working directory, and
+// finally the provided fallback directory.
+func ExecutionDir(ctx context.Context, dir, fallback string) string {
 	if dir != "" {
 		return dir
 	}
-	return b.WorkDir
+	return operation.WorkDirFromContext(ctx, fallback)
+}
+
+// ExecutionDir returns the directory of one invocation, checking the explicit
+// execution directory, then the operation context working directory, and
+// finally the command's fallback WorkDir.
+func (b *Base) ExecutionDir(ctx context.Context, dir string) string {
+	return ExecutionDir(ctx, dir, b.WorkDir)
 }
 
 func (b *Base) InitLogger(logger telemetry.Logger) {
@@ -175,4 +184,43 @@ func (b *Base) EmitLootCtx(
 	}
 	b.Events.Publish(event)
 	return nil
+}
+
+// LocalArtifactHandler returns a host-side callback that publishes artifacts
+// forwarded from a shim-local subprocess into b.Events with host correlation.
+func (b *Base) LocalArtifactHandler() func(context.Context, coretool.LocalArtifact) error {
+	return func(ctx context.Context, art coretool.LocalArtifact) error {
+		resultID := art.ResultID
+		if resultID == "" {
+			resultID = ArtifactResultIDFromJSON(art.Tool, art.Kind, art.Target, art.Data)
+		}
+		return b.EmitArtifactJSONCtx(ctx, resultID, art.Tool, art.Kind, art.Target, art.Data)
+	}
+}
+
+// LocalLootHandler returns a host-side callback that publishes loots forwarded
+// from a shim-local subprocess into b.Events with host correlation.
+func (b *Base) LocalLootHandler() func(context.Context, coretool.LocalLoot) error {
+	return func(ctx context.Context, loot coretool.LocalLoot) error {
+		return b.EmitLootCtx(ctx, loot.ResultID, loot.Tool, loot.Kind, loot.Target, loot.Priority, loot.Description, loot.VerificationStatus, loot.Tags)
+	}
+}
+
+// EmitLocalArtifact marshals data and forwards one artifact from a shim-local
+// subprocess to the host event stream.
+func EmitLocalArtifact(rt *coretool.LocalRuntime, tool, kind, target string, data any) {
+	if rt == nil || data == nil {
+		return
+	}
+	raw, err := json.Marshal(data)
+	if err != nil {
+		return
+	}
+	_ = rt.EmitArtifact(coretool.LocalArtifact{
+		ResultID: ArtifactResultIDFromJSON(tool, kind, target, raw),
+		Tool:     tool,
+		Kind:     kind,
+		Target:   target,
+		Data:     raw,
+	})
 }

@@ -149,7 +149,7 @@ func runCLI(ctx context.Context, args []string, stdin io.Reader, stdout, stderr 
 	case cfg.RunModeInbox:
 		return runInbox(ctx, newCyberScanProfile, &option, logger, stdin, taskOutput.Stdout(), taskOutput)
 	case cfg.RunModeScanner:
-		return runDirectScannerMode(ctx, newCyberScanProfile, &option, parsed.ScannerArgs, logger, taskOutput)
+		return runDirectScannerMode(ctx, newCyberScanProfile, &option, parsed.ScannerArgs, stdin, logger, taskOutput)
 	}
 	return nil
 }
@@ -250,7 +250,7 @@ func parseScannerCLI(scannerName string, rootArgs, scannerRest []string, stdout 
 	} else {
 		scannerArgs = append([]string(nil), scannerRest...)
 	}
-	if scannerBoolFlagEnabled(scannerArgs, "--debug") {
+	if scannerDebugFlagEnabledFor(scannerName, scannerArgs) {
 		option.Debug = true
 	}
 	if err := cfg.ResolveOutputFormat(&option); err != nil {
