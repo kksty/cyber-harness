@@ -38,7 +38,7 @@ func TestReadHelpModeFromEnvSelectsLayeredOnlyForExactValue(t *testing.T) {
 
 // saker_help is a short local lookup: its description says it only returns
 // contracts, does not call the CLI or read the ledger, and lists the topics;
-// its schema requires topic and enumerates the seven valid values.
+// its schema requires topic and enumerates the eight valid values.
 func TestHelpToolDefinitionListsRequiredTopicAndTopics(t *testing.T) {
 	help := newHelpTool()
 	definition := help.Definition()
@@ -51,7 +51,7 @@ func TestHelpToolDefinitionListsRequiredTopicAndTopics(t *testing.T) {
 	if len(help.Description()) >= 400 {
 		t.Errorf("saker_help description is %d bytes; it should stay short", len(help.Description()))
 	}
-	for _, want := range []string{"完整契约", "只读", "不调用 Saker CLI", "不读取账本", "blocked", "先查", "topic 必填", "board、wake、focus、facts、changes、readiness、playbooks"} {
+	for _, want := range []string{"完整契约", "只读", "不调用 Saker CLI", "不读取账本", "blocked", "先查", "topic 必填", "board、wake、focus、facts、changes、readiness、playbooks、kb"} {
 		if !strings.Contains(help.Description(), want) {
 			t.Errorf("saker_help description is missing %q: %q", want, help.Description())
 		}
@@ -166,7 +166,7 @@ func TestHelpFactsTopicEqualsFullFactsDescription(t *testing.T) {
 // the valid topics; it must never look like an empty or successful contract,
 // and the local lookup must not run the CLI or leak the auth value.
 func TestHelpRejectsInvalidTopicsAndArguments(t *testing.T) {
-	allTopics := "可选值：board、wake、focus、facts、changes、readiness、playbooks"
+	allTopics := "可选值：board、wake、focus、facts、changes、readiness、playbooks、kb"
 	cases := []struct {
 		name      string
 		arguments string

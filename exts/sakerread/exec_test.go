@@ -434,6 +434,8 @@ func TestOperationTimeoutBudgetsForSequentialCLIRequests(t *testing.T) {
 		{"focus single request", defaultTimeout, focusTopic, []string{"--intent", "in_1"}, 60 * time.Second},
 		{"changes single request", defaultTimeout, changesTopic, []string{"--since", "3"}, 60 * time.Second},
 		{"playbooks id single request", defaultTimeout, playbooksTopic, []string{"--id", "pb_1"}, 60 * time.Second},
+		{"kb search single request", defaultTimeout, kbTopic, []string{"--q", "relay"}, 60 * time.Second},
+		{"kb id single request", defaultTimeout, kbTopic, []string{"--id", "kb_1"}, 60 * time.Second},
 		{"facts list single request", defaultTimeout, factsTopic, nil, 60 * time.Second},
 		{"facts one id single request", defaultTimeout, factsTopic, []string{"--ids", "f_1"}, 60 * time.Second},
 		{"wake three requests", defaultTimeout, wakeTopic, nil, 120 * time.Second},
@@ -621,6 +623,67 @@ func TestExecuteRealProcessRoundTrip(t *testing.T) {
 	}
 	if !observed.AuthPresent || observed.AuthSHA256 != sha256Hex(token) {
 		t.Errorf("per-turn SAKER_AUTH was not delivered verbatim: present=%v hash=%q", observed.AuthPresent, observed.AuthSHA256)
+	}
+}
+
+// saker_kb crosses the same real process boundary: the mapped search/id flags
+// reach the CLI, the per-turn environment and work dir are layered, and the
+// unknown-id error text comes back instead of being replaced.
+func TestKBExecuteRealProcessRoundTrip(t *testing.T) {
+	exe := testBinary(t)
+	workDir := t.TempDir()
+	const token = "Authorization: Bearer turn-secret-token"
+	cases := []struct {
+		name string
+		args string
+		want []string
+	}{
+		{"search", `{"q":"kerberos relay","tag":"ad","limit":5,"offset":10}`, []string{"kb", "--q", "kerberos relay", "--tag", "ad", "--limit", "5", "--offset", "10"}},
+		{"id", `{"id":"kb_1"}`, []string{"kb", "--id", "kb_1"}},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			ctx := contextWithToolEnv(workDir,
+				helperProcessEnv+"=1",
+				helperModeEnv+"=capture",
+				"SAKER_BIN="+filepath.ToSlash(exe),
+				"SAKER_AUTH="+token,
+				"SAKER_BATTLE=http://127.0.0.1:9/p/demo/api",
+			)
+			tool := toolsByName(t, newTools(defaultCommandRunner, 5*time.Second))[kbToolName]
+			result, err := tool.Execute(ctx, test.args)
+			if err != nil {
+				t.Fatalf("Execute returned error: %v", err)
+			}
+			if result.IsError {
+				t.Fatalf("helper run failed: %s", coretool.ResultText(result))
+			}
+			text := coretool.ResultText(result)
+			if strings.Contains(text, "turn-secret-token") {
+				t.Fatalf("tool output leaked SAKER_AUTH: %q", text)
+			}
+			var observed struct {
+				Args        []string `json:"args"`
+				Cwd         string   `json:"cwd"`
+				Battle      string   `json:"battle"`
+				AuthPresent bool     `json:"auth_present"`
+			}
+			if err := json.Unmarshal([]byte(text), &observed); err != nil {
+				t.Fatalf("helper output is not the captured JSON: %q (%v)", text, err)
+			}
+			if !slices.Equal(observed.Args, test.want) {
+				t.Errorf("helper argv = %v, want %v", observed.Args, test.want)
+			}
+			if !samePath(observed.Cwd, workDir) {
+				t.Errorf("helper cwd = %q, want %q", observed.Cwd, workDir)
+			}
+			if observed.Battle != "http://127.0.0.1:9/p/demo/api" {
+				t.Errorf("per-turn SAKER_BATTLE = %q", observed.Battle)
+			}
+			if !observed.AuthPresent {
+				t.Error("per-turn SAKER_AUTH was not delivered")
+			}
+		})
 	}
 }
 

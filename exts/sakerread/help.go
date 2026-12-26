@@ -43,10 +43,10 @@ func currentReadHelpMode() readHelpMode {
 // model has a concrete reason to look up the full one. In layered mode every
 // read tool keeps a short resident description and this lookup returns that
 // tool's complete text.
-const helpToolDescription = "查看 Saker 只读工具的完整契约（用途、参数、输出与续读）。只读本地：只返回文本，不调用 Saker CLI、不读取账本，也不依赖环境。遇 blocked、跨页版本变化、多 id 预览、错误等边界或不确定怎么续读时，先查对应 topic。topic 必填，可选值：board、wake、focus、facts、changes、readiness、playbooks。"
+const helpToolDescription = "查看 Saker 只读工具的完整契约（用途、参数、输出与续读）。只读本地：只返回文本，不调用 Saker CLI、不读取账本，也不依赖环境。遇 blocked、跨页版本变化、多 id 预览、错误等边界或不确定怎么续读时，先查对应 topic。topic 必填，可选值：board、wake、focus、facts、changes、readiness、playbooks、kb。"
 
 type helpArgs struct {
-	Topic string `json:"topic" jsonschema:"description=要查看完整契约的读工具 topic,enum=board,enum=wake,enum=focus,enum=facts,enum=changes,enum=readiness,enum=playbooks"`
+	Topic string `json:"topic" jsonschema:"description=要查看完整契约的读工具 topic,enum=board,enum=wake,enum=focus,enum=facts,enum=changes,enum=readiness,enum=playbooks,enum=kb"`
 }
 
 // helpTool serves the full contract of one read tool from the same description
@@ -107,6 +107,8 @@ func readToolContract(topic string) (string, bool) {
 		return readinessToolDescription, true
 	case playbooksTopic:
 		return playbooksToolDescription, true
+	case kbTopic:
+		return kbToolDescription, true
 	default:
 		return "", false
 	}

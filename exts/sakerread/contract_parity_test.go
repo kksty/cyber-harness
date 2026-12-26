@@ -28,7 +28,7 @@ import (
 // same snapshot to compare the Saker CLI flags, trailer and Skill/prompt names
 // against it; a drift on either side fails one of the two tests.
 //
-// Baseline: default full mode (SAKER_READ_HELP unset), seven tools, facts long
+// Baseline: default full mode (SAKER_READ_HELP unset), eight tools, facts long
 // description byte-for-byte. Refresh after an intentional full-mode contract
 // change with:
 //
@@ -48,7 +48,7 @@ const (
 
 // readContractToolOrder is the baseline registration order in full mode.
 var readContractToolOrder = []string{
-	boardToolName, wakeToolName, focusToolName, factsToolName, changesToolName, readinessToolName, playbooksToolName,
+	boardToolName, wakeToolName, focusToolName, factsToolName, changesToolName, readinessToolName, playbooksToolName, kbToolName,
 }
 
 // readContractVerbByTool is the one-to-one tool -> CLI verb mapping the
@@ -61,6 +61,7 @@ var readContractVerbByTool = map[string]string{
 	changesToolName:   "changes",
 	readinessToolName: "readiness",
 	playbooksToolName: "playbooks",
+	kbToolName:        "kb",
 }
 
 // readContractTrailerFields is the trailer contract the CLI's cliWriter.finish
@@ -89,6 +90,7 @@ type readContractPagination struct {
 	ServerPaged   bool     `json:"server_paged"`
 	LimitArg      bool     `json:"limit_arg"`
 	CursorArg     bool     `json:"cursor_arg"`
+	OffsetArg     bool     `json:"offset_arg,omitempty"`
 	DetailWindows []string `json:"detail_windows,omitempty"`
 }
 
@@ -104,6 +106,7 @@ var readContractExpectedPagination = map[string]readContractPagination{
 	changesToolName:   {ServerPaged: true, LimitArg: true, CursorArg: true},
 	readinessToolName: {ServerPaged: false, LimitArg: false, CursorArg: false},
 	playbooksToolName: {ServerPaged: true, LimitArg: true, CursorArg: true, DetailWindows: []string{"doc_offset", "doc_limit"}},
+	kbToolName:        {ServerPaged: true, LimitArg: true, CursorArg: false, OffsetArg: true},
 }
 
 type readContractTrailer struct {
@@ -134,7 +137,7 @@ type readContractSnapshot struct {
 // readContractLayeredTool pins one short resident description from the
 // SAKER_READ_HELP=layered arm. Saker now defaults to layered, so the full-only
 // snapshot above cannot lock what the model sees in production; this snapshot
-// is the harness-side golden for the seven short descriptions and saker_help.
+// is the harness-side golden for the eight short descriptions and saker_help.
 type readContractLayeredTool struct {
 	Name              string `json:"name"`
 	Verb              string `json:"verb"`
@@ -393,6 +396,13 @@ func readContractAllFlags(t *testing.T, tool *cliTool, info readContractArgsInfo
 		emitted = append(emitted, readContractEmittedFlags(t, tool, `{"id":"pb_sample","doc_offset":0,"doc_limit":1}`)...)
 		return slices.Compact(readContractSorted(emitted))
 	}
+	// kb's id mode is exclusive with every list parameter, so the all-args
+	// helper cannot put id and q/tag/limit/offset in one valid sample either.
+	if tool.name == kbToolName {
+		emitted := readContractEmittedFlags(t, tool, `{"id":"kb_sample"}`)
+		emitted = append(emitted, readContractEmittedFlags(t, tool, `{"q":"sample","tag":"sample","limit":1,"offset":1}`)...)
+		return slices.Compact(readContractSorted(emitted))
+	}
 	emitted := readContractEmittedFlags(t, tool, readContractAllArguments(t, info))
 	if tool.name == factsToolName {
 		emitted = append(emitted, readContractEmittedFlags(t, tool, `{"ids":["f_sample"],"record_version":1}`)...)
@@ -639,10 +649,12 @@ func TestReadContractPaginationCapabilities(t *testing.T) {
 			schema := readContractSchemaOf(t, tool)
 			_, hasLimit := schema.Properties["limit"]
 			_, hasCursor := schema.Properties["cursor"]
+			_, hasOffset := schema.Properties["offset"]
 			got := readContractPagination{
-				ServerPaged: hasLimit && hasCursor,
+				ServerPaged: hasLimit && (hasCursor || hasOffset),
 				LimitArg:    hasLimit,
 				CursorArg:   hasCursor,
+				OffsetArg:   hasOffset,
 			}
 			for _, window := range readContractDetailWindows {
 				if _, ok := schema.Properties[window]; ok {
@@ -709,9 +721,10 @@ func readContractBuildSnapshot(t *testing.T, tools []*cliTool) readContractSnaps
 			required = []string{}
 		}
 		pagination := readContractPagination{
-			ServerPaged: schema.Properties != nil && schema.Properties["limit"] != nil && schema.Properties["cursor"] != nil,
+			ServerPaged: schema.Properties != nil && schema.Properties["limit"] != nil && (schema.Properties["cursor"] != nil || schema.Properties["offset"] != nil),
 			LimitArg:    schema.Properties["limit"] != nil,
 			CursorArg:   schema.Properties["cursor"] != nil,
+			OffsetArg:   schema.Properties["offset"] != nil,
 		}
 		for _, window := range readContractDetailWindows {
 			if schema.Properties[window] != nil {
@@ -1071,7 +1084,7 @@ func TestReadContractHelpMirrorsFullDescriptions(t *testing.T) {
 }
 
 // readContractBuildLayeredSnapshot captures the complete SAKER_READ_HELP=layered
-// resident surface: the seven short tool descriptions in registration order and
+// resident surface: the eight short tool descriptions in registration order and
 // the local saker_help definition (description plus topic enum). It is separate
 // from the full snapshot because the full-mode loader must keep its "full"
 // baseline, while layered is now the Saker default and needs its own golden.
@@ -1110,7 +1123,7 @@ func readContractBuildLayeredSnapshot(t *testing.T) readContractLayeredSnapshot 
 	snapshot := readContractLayeredSnapshot{
 		Schema: readContractLayeredSchemaTag,
 		Mode:   readContractLayeredMode,
-		Source: "exts/sakerread SAKER_READ_HELP=layered: seven short resident descriptions + saker_help (help returns the full-mode descriptions)",
+		Source: "exts/sakerread SAKER_READ_HELP=layered: eight short resident descriptions + saker_help (help returns the full-mode descriptions)",
 		Help: readContractLayeredHelp{
 			Name:              helpToolName,
 			DescriptionBytes:  helpSize,

@@ -20,7 +20,8 @@ import (
 // Recognized names: "subagent" (the native delegation tool), "ioa" (the IOA
 // collaboration surface: client commands, prompt section and console bindings)
 // and "sakerread" (the Saker read-only tools: saker_board, saker_wake,
-// saker_focus, saker_facts, saker_changes, saker_readiness, saker_playbooks).
+// saker_focus, saker_facts, saker_changes, saker_readiness, saker_playbooks,
+// saker_kb).
 // "ioa" never removes an IOA server: hosts that run one (the Web host) keep
 // their message transport. "sakerread" only omits the model-facing tools; it
 // does not change the CLI or the ledger, so a control run can exclude them

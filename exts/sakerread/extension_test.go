@@ -84,7 +84,7 @@ func TestExtensionRegistersAllReadToolsByDefault(t *testing.T) {
 	}
 }
 
-// SAKER_READ_HELP=layered is read when the extension loads: all seven read
+// SAKER_READ_HELP=layered is read when the extension loads: all eight read
 // tools get short resident descriptions, saker_help is mounted, and the help
 // lookup works through the real tool registry without any Saker environment.
 func TestExtensionLayeredModeAddsHelpAndShortDescriptions(t *testing.T) {

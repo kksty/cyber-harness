@@ -13,7 +13,7 @@ import (
 	coretool "github.com/chainreactors/cyber/core/tool"
 )
 
-// readToolNames is defined in tools.go: the seven CLI read verbs are production
+// readToolNames is defined in tools.go: the eight CLI read verbs are production
 // knowledge (registration order and saker_help topics), not test-only data.
 // saker_help is not a read verb and is not part of that list.
 
@@ -136,7 +136,7 @@ func TestToolDescriptionsStateTheReadContractV2(t *testing.T) {
 			"evidence_incomplete=true",
 			"evidence_note",
 			"has_more=false 时忽略 next_cursor（可能仍是 watermark）",
-			"fact_meta 给完整摘要（最多 400 字符，裁剪时 summary_truncated=true）、claim_form 空=未声明（不默认 observation）、applies_to（kind:value 或空）、entity_ref、observed_at/effective_at（空=未提供）、source_ref、severity、tags",
+			"fact_meta 给完整摘要（最多 400 字符，裁剪时 summary_truncated=true）、claim_form 空=未声明（不默认 observation）、applies_to（kind:value 或空）、entity_ref、observed_at/effective_at（空=未提供）、source_ref、severity、可选 severity_basis（非空才输出；最多 500 字符，说明定级依据或为何未定级；输出超过 400 字符时裁剪并给 severity_basis_truncated=true，完整值走 HTTP）、tags",
 			"时间为空不是 0 或当前时间",
 			"fact_evidence 后给 type=evidence 行",
 			"unavailable=true",
@@ -156,14 +156,14 @@ func TestToolDescriptionsStateTheReadContractV2(t *testing.T) {
 		},
 		playbooksToolName: {
 			"不带 id 为列表",
-			"按该意图召回候选",
+			"按该意图相关词与条件匹配排序参考条目",
 			"完整知识表",
 			"id 模式按 id 读取单条详情",
 			"列表首行固定 type=page",
 			"when（最多 400 字符，裁剪时 when_truncated=true）",
 			"status 是读面派生的 confirmed/candidate/retired",
 			"source_changed/content_changed",
-			"召回行给 id、status、title、when、outcome、score、match、missing_tags、supporting_facts、source_changed/content_changed、tactic_reference",
+			"匹配行给 id、status、title、when、outcome、score、match、missing_tags、supporting_facts、source_changed/content_changed、tactic_reference",
 			"type=playbook",
 			"type=playbook_source",
 			"from_facts=id 或 id@断言版本",
@@ -288,7 +288,7 @@ func TestToolDescriptionsPinTheReadContractClarifications(t *testing.T) {
 	}
 }
 
-// fullDescriptionBaseline pins the seven full-mode descriptions to the exact
+// fullDescriptionBaseline pins the eight full-mode descriptions to the exact
 // bytes the model sees. The default arm must not move accidentally:
 // SAKER_READ_HELP unset or any value other than "layered" keeps these strings,
 // and saker_help returns them verbatim. Update this table only for an
@@ -302,24 +302,25 @@ var fullDescriptionBaseline = []struct {
 	{boardToolName, 1762, "467ba9b4f1f583de8cb48581f627fce070abba4daa675a61cc9eea487372b5be"},
 	{wakeToolName, 1270, "53363b89e5a16bcb04577da4d0710e0ecff71f054948a6910696be9841877c0b"},
 	{focusToolName, 2603, "552cb08720d5b754277957d8f566b79fc8874113d8c79975c2fee3a24bdaf41b"},
-	{factsToolName, 6861, "f8c101938dc02b9ec984415be7d3c0484d24187b47886669d6b814a18d521941"},
+	{factsToolName, 7056, "b5bf8e76f575994e89b77d501529ecfd0ec1e190b2cd42858a29f46ed0904e25"},
 	{changesToolName, 1431, "664d71033697097253b1191b8218b41d87df6978d7ebf9d2bfbd5d9f6af7ce21"},
 	{readinessToolName, 2211, "d84d669a7403e42a156af7629fda176a4fe37b97297b2856130fd72417fdd1f7"},
-	{playbooksToolName, 3352, "1f4c581b7a20e39f4828b241835580fcc3f9829a2c9c7f8fd1745b410966dfda"},
+	{playbooksToolName, 3554, "d0f6dc3a2d9f4afa4c4ef4bfa476a4d50acba297c74ec9c0933b4e21de88a0bd"},
+	{kbToolName, 3536, "e1bf156ef178364f26cbac4b65e463d3990b4e654cf8407f1425a71d64f0d031"},
 }
 
 // layeredDescriptionBaseline pins the layered resident surface that Saker now
-// uses by default. Exact bytes/sha for all seven tools and saker_help live in
+// uses by default. Exact bytes/sha for all eight tools and saker_help live in
 // testdata/read-contract-layered.json; these totals are a second, cheap guard
 // so a silent growth in the resident text fails even before reading the
 // snapshot. Update together with the layered snapshot after an intentional
 // contract change.
 const (
-	layeredResidentDescriptionTotal = 10007
-	layeredHelpDescriptionBytes     = 385
+	layeredResidentDescriptionTotal = 11783
+	layeredHelpDescriptionBytes     = 390
 )
 
-// The default surface is the A arm of the A/B: seven read tools, no saker_help,
+// The default surface is the A arm of the A/B: eight read tools, no saker_help,
 // and the full descriptions recorded above byte for byte.
 func TestFullModeDescriptionsMatchTheBaseline(t *testing.T) {
 	byName := toolsByName(t, newTools(nil, time.Second))
@@ -372,7 +373,7 @@ func TestNewToolsStaysFullWhenEnvIsLayered(t *testing.T) {
 	}
 }
 
-// Layered mode is the B arm: all seven read tools carry short resident
+// Layered mode is the B arm: all eight read tools carry short resident
 // descriptions that point at saker_help, every schema is untouched, and the
 // added saker_help carries a short description and returns the full contract.
 func TestLayeredModeShortensAllDescriptionsAndAddsHelp(t *testing.T) {
@@ -507,6 +508,16 @@ func TestLayeredDescriptionsKeepHonestyClauses(t *testing.T) {
 			"source_changed/content_changed=true 表示原确认不再被当前来源/内容支持",
 			"tactic_reference=true 只作打法参考、不是当前目标前提",
 			"历史经验，不是当前事实或前提",
+		},
+		kbToolName: {
+			"不是本项目的事实、前提或证据",
+			"不是必做流程",
+			"不要为读完整库逐页列举",
+			"列表行只是摘要",
+			"id 与 q/tag/limit/offset 互斥",
+			"total 是匹配总数，不是本页条数",
+			"无 CLI 续读参数",
+			"不写入知识库",
 		},
 	}
 	for name, clauses := range want {
@@ -847,6 +858,16 @@ func TestArgumentsMapToReadVerbFlags(t *testing.T) {
 		{"playbooks table filters", playbooksToolName, `{"q":"redis","tag":"auth","status":"candidate","archived":"include","limit":3,"cursor":"c"}`, []string{"playbooks", "--q", "redis", "--tag", "auth", "--status", "candidate", "--archived", "include", "--limit", "3", "--cursor", "c"}},
 		{"playbooks recall", playbooksToolName, `{"intent":"in_1","q":"redis","limit":3,"cursor":"c"}`, []string{"playbooks", "--intent", "in_1", "--q", "redis", "--limit", "3", "--cursor", "c"}},
 		{"playbooks detail windows", playbooksToolName, `{"id":"pb_1","doc_offset":0,"doc_limit":500}`, []string{"playbooks", "--id", "pb_1", "--doc-offset", "0", "--doc-limit", "500"}},
+		{"kb defaults", kbToolName, `{}`, []string{"kb"}},
+		{"kb id", kbToolName, `{"id":"kb_1"}`, []string{"kb", "--id", "kb_1"}},
+		{"kb id trimmed", kbToolName, `{"id":"  kb_1  "}`, []string{"kb", "--id", "kb_1"}},
+		{"kb id ignores zero list fields", kbToolName, `{"id":"kb_1","limit":0,"offset":0}`, []string{"kb", "--id", "kb_1"}},
+		{"kb blank id is list", kbToolName, `{"id":"   ","q":"kerberos"}`, []string{"kb", "--q", "kerberos"}},
+		{"kb search all", kbToolName, `{"q":" kerberos relay ","tag":"ad","limit":8,"offset":12}`, []string{"kb", "--q", "kerberos relay", "--tag", "ad", "--limit", "8", "--offset", "12"}},
+		{"kb search q only", kbToolName, `{"q":"smb signing"}`, []string{"kb", "--q", "smb signing"}},
+		{"kb tag only", kbToolName, `{"tag":"linux,privesc"}`, []string{"kb", "--tag", "linux,privesc"}},
+		{"kb list zero defaults omitted", kbToolName, `{"q":"x","limit":0,"offset":0}`, []string{"kb", "--q", "x"}},
+		{"kb limit at max", kbToolName, `{"limit":20}`, []string{"kb", "--limit", "20"}},
 		{"changes defaults", changesToolName, `{}`, []string{"changes"}},
 		{"changes since", changesToolName, `{"since":10}`, []string{"changes", "--since", "10"}},
 		{"changes explicit zero since", changesToolName, `{"since":0}`, []string{"changes", "--since", "0"}},
@@ -883,6 +904,186 @@ func TestArgumentsMapToReadVerbFlags(t *testing.T) {
 			}
 		})
 	}
+}
+
+// saker_kb is optional world knowledge, not project facts or a procedure. The
+// description must keep that distinction, the brief-first offset pagination
+// contract, and the bounded-body fallback visible before the model calls it.
+func TestKBDescriptionStatesOptionalWorldKnowledgeAndOffsetPagination(t *testing.T) {
+	full := toolsByName(t, newTools(nil, time.Second))[kbToolName]
+	layered := toolsByName(t, newToolsForMode(nil, time.Second, readHelpModeLayered))[kbToolName]
+	helpResult, err := newHelpTool().Execute(context.Background(), `{"topic":"kb"}`)
+	if err != nil || helpResult.IsError {
+		t.Fatalf("saker_help(kb) = %v, %v", helpResult, err)
+	}
+	for source, text := range map[string]string{
+		"full": full.Description(), "layered": layered.Description(), "help": coretool.ResultText(helpResult),
+	} {
+		for _, want := range []string{
+			"GENERAL TACTICS", "只读", "不是本项目的事实、前提或证据", "不是必做流程",
+			"不要为读完整库", "列表行只是摘要", "所有词都须命中", "type=kb_page",
+			"total 是匹配总数，不是本页条数", "id 与 q/tag/limit/offset 互斥",
+			"next_offset", "has_more=false 时到底",
+		} {
+			if !strings.Contains(text, want) {
+				t.Errorf("%s kb description is missing world-knowledge/paging clause %q", source, want)
+			}
+		}
+	}
+	for _, want := range []string{
+		"省略或 0 用默认 5、最大 20", "逗号分隔多个值表示都要满足", "offset 起始偏移（非负整数；缺省 0）", "description_truncated",
+		"applicability_truncated", "source_truncated", "id_truncated", "license_truncated", "q_truncated", "command_truncated",
+		"has_detail=false 表示没有正文", "created_at、revision", "type=kb_command", "有正文时再给 type=kb_detail",
+		"type=kb_detail（id、bytes、offset=0、returned、has_more、detail）",
+		"没有 CLI 续读参数", "$API/kb?id=<id>", "$SAKER_AGENT 或 $SAKER_BATTLE", "不写入、不修改知识库",
+		"next_cursor 恒为空", "truncated=true 时本页不完整",
+	} {
+		if !strings.Contains(full.Description(), want) {
+			t.Errorf("full kb description is missing contract clause %q", want)
+		}
+	}
+	if got := coretool.ResultText(helpResult); got != full.Description() {
+		t.Errorf("saker_help(kb) = %d bytes, want the full kb contract (%d bytes)", len(got), len(full.Description()))
+	}
+	if !strings.Contains(layered.Description(), "limit 缺省 5 最大 20") ||
+		!strings.Contains(layered.Description(), "无 cursor，next_cursor 恒为空") ||
+		!strings.Contains(layered.Description(), "忽略 next_offset") ||
+		!strings.Contains(layered.Description(), "无 CLI 续读参数") {
+		t.Error("layered kb description lost the offset-paging or bounded-body rules")
+	}
+}
+
+// The kb schema names exactly the CLI flags and says which values are exclusive
+// or bounded, so the model can see the contract without a help round-trip.
+func TestKBSchemaDescribesFieldsAndBounds(t *testing.T) {
+	schema := coretool.SchemaOf(kbArgs{})
+	if len(schema.Required) != 0 {
+		t.Fatalf("kb args must all be optional, required = %v", schema.Required)
+	}
+	for _, field := range []string{"id", "q", "tag", "limit", "offset"} {
+		if _, ok := schema.Properties.Get(field); !ok {
+			t.Errorf("kb schema is missing %q", field)
+		}
+	}
+	if _, ok := schema.Properties.Get("query"); ok {
+		t.Error("kb schema exposes query instead of q")
+	}
+	for _, field := range []string{"id", "q", "tag"} {
+		prop, ok := schema.Properties.Get(field)
+		if !ok || prop.Type != "string" {
+			t.Errorf("kb %s schema = %#v, want string", field, prop)
+		}
+	}
+	for _, field := range []string{"limit", "offset"} {
+		prop, ok := schema.Properties.Get(field)
+		if !ok || prop.Type != "integer" {
+			t.Errorf("kb %s schema = %#v, want integer", field, prop)
+		}
+	}
+	id, _ := schema.Properties.Get("id")
+	for _, want := range []string{"互斥", "完整正文"} {
+		if !strings.Contains(id.Description, want) {
+			t.Errorf("kb id schema description is missing %q: %q", want, id.Description)
+		}
+	}
+	q, _ := schema.Properties.Get("q")
+	if !strings.Contains(q.Description, "所有词都须命中") {
+		t.Errorf("kb q schema description is missing the all-terms rule: %q", q.Description)
+	}
+	limit, _ := schema.Properties.Get("limit")
+	if !strings.Contains(limit.Description, "最大 20") {
+		t.Errorf("kb limit schema description is missing the max bound: %q", limit.Description)
+	}
+	offset, _ := schema.Properties.Get("offset")
+	for _, want := range []string{"非负整数", "互斥"} {
+		if !strings.Contains(offset.Description, want) {
+			t.Errorf("kb offset schema description is missing %q: %q", want, offset.Description)
+		}
+	}
+}
+
+// Search rows are briefs and detail rows carry the body; the tool passes the
+// CLI text through unchanged and treats an empty page and an unknown id
+// differently instead of inventing a result.
+func TestKBExecuteSearchPassesThroughOutputAndUnknownIDError(t *testing.T) {
+	t.Run("search", func(t *testing.T) {
+		stdout := "type=kb_page\tscope=kb\tmode=search\tq=kerberos relay\ttags=ad\ttotal=9\toffset=5\tlimit=5\treturned=2\thas_more=true\tnext_offset=7\n" +
+			"type=kb\tid=kb_1\ttitle=Relay\taliases=\ttags=ad\tdescription=trigger\thas_detail=true\tn_commands=1\n" +
+			"truncated=false\ndropped=0\nhas_more=true\nnext_cursor=\n"
+		var requests []commandRequest
+		run := func(_ context.Context, req commandRequest) processResult {
+			requests = append(requests, req)
+			return processResult{stdout: stdout}
+		}
+		result, err := toolsByName(t, newTools(run, time.Second))[kbToolName].Execute(
+			contextWithToolEnv("", "SAKER_BIN=/turn/saker", "SAKER_AUTH=Authorization: Bearer turn-secret"),
+			`{"q":"kerberos relay","tag":"ad","offset":5,"limit":5}`,
+		)
+		if err != nil {
+			t.Fatalf("Execute returned error: %v", err)
+		}
+		if result.IsError {
+			t.Fatalf("search failed: %s", coretool.ResultText(result))
+		}
+		if len(requests) != 1 {
+			t.Fatalf("runner calls = %d, want 1", len(requests))
+		}
+		wantArgs := []string{"kb", "--q", "kerberos relay", "--tag", "ad", "--limit", "5", "--offset", "5"}
+		if got := requests[0].args; !slices.Equal(got, wantArgs) {
+			t.Fatalf("argv = %v, want %v", got, wantArgs)
+		}
+		if got := coretool.ResultText(result); got != stdout {
+			t.Errorf("search output was changed:\ngot  %q\nwant %q", got, stdout)
+		}
+	})
+
+	t.Run("empty search is not an error", func(t *testing.T) {
+		stdout := "type=kb_page\tscope=kb\tmode=search\tq=no-such-term\ttags=\ttotal=0\toffset=0\tlimit=5\treturned=0\thas_more=false\tnext_offset=\n" +
+			"truncated=false\ndropped=0\nhas_more=false\nnext_cursor=\n"
+		run := func(context.Context, commandRequest) processResult {
+			return processResult{stdout: stdout}
+		}
+		result, err := toolsByName(t, newTools(run, time.Second))[kbToolName].Execute(
+			contextWithToolEnv("", "SAKER_BIN=/turn/saker"), `{"q":"no-such-term"}`)
+		if err != nil || result.IsError {
+			t.Fatalf("empty search = %v, %v", coretool.ResultText(result), err)
+		}
+		if got := coretool.ResultText(result); got != stdout {
+			t.Errorf("empty search output was changed: %q", got)
+		}
+	})
+
+	t.Run("unknown id error passes through", func(t *testing.T) {
+		var requests []commandRequest
+		run := func(_ context.Context, req commandRequest) processResult {
+			requests = append(requests, req)
+			return processResult{stderr: "error=404 知识条目不存在\n", exitCode: 1}
+		}
+		result, err := toolsByName(t, newTools(run, time.Second))[kbToolName].Execute(
+			contextWithToolEnv("", "SAKER_BIN=/turn/saker", "SAKER_AUTH=Authorization: Bearer turn-secret"),
+			`{"id":"missing_kb"}`,
+		)
+		if err != nil {
+			t.Fatalf("Execute returned error: %v", err)
+		}
+		if result == nil || !result.IsError {
+			t.Fatalf("unknown id was not an error: %#v", result)
+		}
+		if len(requests) != 1 || !slices.Equal(requests[0].args, []string{"kb", "--id", "missing_kb"}) {
+			t.Fatalf("requests = %#v, want one kb --id missing_kb call", requests)
+		}
+		text := coretool.ResultText(result)
+		for _, want := range []string{"saker_kb", "执行失败（exit code 1）", "stderr:", "error=404", "知识条目不存在"} {
+			if !strings.Contains(text, want) {
+				t.Errorf("unknown id error %q is missing %q", text, want)
+			}
+		}
+		for _, forbidden := range []string{"type=kb_page", "type=kb_detail", "turn-secret", "Authorization: Bearer"} {
+			if strings.Contains(text, forbidden) {
+				t.Errorf("unknown id error fabricated or leaked %q: %q", forbidden, text)
+			}
+		}
+	})
 }
 
 func TestInvalidArgumentsAreRejectedBeforeRunningTheCLI(t *testing.T) {
@@ -927,6 +1128,17 @@ func TestInvalidArgumentsAreRejectedBeforeRunningTheCLI(t *testing.T) {
 		{"playbooks recall plus table filter", playbooksToolName, `{"intent":"in_1","status":"candidate"}`, "召回模式不使用"},
 		{"playbooks invalid status", playbooksToolName, `{"status":"unknown"}`, "status 只能是"},
 		{"playbooks invalid archived", playbooksToolName, `{"archived":"maybe"}`, "archived 只能是"},
+		{"kb unknown query field", kbToolName, `{"query":"redis"}`, "未知参数"},
+		{"kb unknown tags field", kbToolName, `{"tags":"ad"}`, "未知参数"},
+		{"kb wrong q type", kbToolName, `{"q":["redis"]}`, "参数 JSON 无效"},
+		{"kb negative limit", kbToolName, `{"limit":-1}`, "limit 必须是非负整数"},
+		{"kb limit above max", kbToolName, `{"limit":21}`, "limit 不能超过 20"},
+		{"kb negative offset", kbToolName, `{"offset":-1}`, "offset 必须是非负整数"},
+		{"kb id plus q", kbToolName, `{"id":"kb_1","q":"redis"}`, "不能同时给列表参数"},
+		{"kb id plus tag", kbToolName, `{"id":"kb_1","tag":"ad"}`, "不能同时给列表参数"},
+		{"kb id plus limit", kbToolName, `{"id":"kb_1","limit":3}`, "不能同时给列表参数"},
+		{"kb id plus offset", kbToolName, `{"id":"kb_1","offset":3}`, "不能同时给列表参数"},
+		{"kb id plus all list fields", kbToolName, `{"id":"kb_1","q":"redis","tag":"ad","limit":3,"offset":3}`, "冲突：limit、offset、q、tag"},
 		{"malformed json", factsToolName, `{`, "参数 JSON 无效"},
 		{"trailing content", factsToolName, `{} {}`, "多余内容"},
 		{"negative since", changesToolName, `{"since":-1}`, "参数 JSON 无效"},

@@ -12,7 +12,7 @@ import (
 
 // Extension registers the Saker read-only verbs as model-facing tools, plus the
 // local saker_help lookup when SAKER_READ_HELP=layered (which also switches all
-// seven read tools to short resident descriptions). It owns no resources and is
+// eight read tools to short resident descriptions). It owns no resources and is
 // safe to compose in any session-bearing profile. The composition root
 // decides whether to mount it (cmd/cyber-scan skips it for
 // CYBER_EXCLUDE_TOOLS=sakerread); a mounted read tool only runs when the turn's
@@ -25,7 +25,7 @@ func New() *Extension { return &Extension{} }
 
 // Load reads SAKER_READ_HELP once and builds the tool surface for that mode.
 // The default (unset or any value other than "layered") keeps every tool's
-// long description and mounts no saker_help. "layered" gives all seven read
+// long description and mounts no saker_help. "layered" gives all eight read
 // tools short resident descriptions and mounts saker_help for the full ones.
 func (e *Extension) Load(scope *extension.Scope) error {
 	return extension.Add[coretool.Tool](scope, newToolsForMode(defaultCommandRunner, defaultTimeout, currentReadHelpMode())...)
