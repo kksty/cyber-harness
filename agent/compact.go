@@ -157,7 +157,9 @@ func compactHistory(ctx context.Context, cfg CompactConfig, msgs []*aop.Message)
 
 	summaryMsg := provider.TextMessage("user",
 		"The conversation history before this point was compacted into the following summary:\n\n<summary>\n"+
-			summary+"\n</summary>")
+			summary+"\n</summary>\n\n"+
+			"This summary is lossy: earlier details may be missing. Before relying on remembered details, "+
+			"re-read any notes, files, ledgers, or other durable sources the task told you to use, and verify them against the current state.")
 	newMsgs := make([]*aop.Message, 0, 2+len(msgs)-cut.FirstKept)
 	newMsgs = append(newMsgs, msgs[0])
 	newMsgs = append(newMsgs, summaryMsg)

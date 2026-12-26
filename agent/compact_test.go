@@ -184,6 +184,10 @@ func TestCompactHistorySummarizesOversizedTurnPrefix(t *testing.T) {
 		!strings.Contains(messageContent(compacted[1]), "prefix checkpoint") {
 		t.Fatalf("split-turn summary = %q", messageContent(compacted[1]))
 	}
+	if !strings.Contains(messageContent(compacted[1]), "This summary is lossy") ||
+		!strings.Contains(messageContent(compacted[1]), "re-read any notes") {
+		t.Fatalf("compacted summary lost the reminder to re-read durable sources: %q", messageContent(compacted[1]))
+	}
 	if result.KeptMessages != 2 {
 		t.Fatalf("compact result = %+v", result)
 	}
