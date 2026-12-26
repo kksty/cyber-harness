@@ -861,7 +861,7 @@ func TestArgumentsMapToReadVerbFlags(t *testing.T) {
 		{"kb defaults", kbToolName, `{}`, []string{"kb"}},
 		{"kb id", kbToolName, `{"id":"kb_1"}`, []string{"kb", "--id", "kb_1"}},
 		{"kb id trimmed", kbToolName, `{"id":"  kb_1  "}`, []string{"kb", "--id", "kb_1"}},
-		{"kb id ignores zero list fields", kbToolName, `{"id":"kb_1","limit":0,"offset":0}`, []string{"kb", "--id", "kb_1"}},
+		{"kb id ignores zero list fields", kbToolName, `{"id":"kb_1","q":"  ","tag":"  ","limit":0,"offset":0}`, []string{"kb", "--id", "kb_1"}},
 		{"kb blank id is list", kbToolName, `{"id":"   ","q":"kerberos"}`, []string{"kb", "--q", "kerberos"}},
 		{"kb search all", kbToolName, `{"q":" kerberos relay ","tag":"ad","limit":8,"offset":12}`, []string{"kb", "--q", "kerberos relay", "--tag", "ad", "--limit", "8", "--offset", "12"}},
 		{"kb search q only", kbToolName, `{"q":"smb signing"}`, []string{"kb", "--q", "smb signing"}},
