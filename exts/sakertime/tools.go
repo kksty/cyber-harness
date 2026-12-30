@@ -33,7 +33,7 @@ const (
 	toolEnvBinKey = "SAKER_BIN"
 )
 
-const timeToolDescription = "读取 Saker 服务端的权威当前时间（只读、无参数）。调用 `$SAKER_BIN time`，返回服务端 JSON：now（RFC3339，带时区偏移）、timezone、zone、unix_ms、utc_offset_seconds。同一 Saker 项目的指挥官与执行者读到同一个时钟；它只是一次即时读数，不设置截止、不启动提醒，也不要求在每轮固定调用。参数只接受空对象 `{}`（或省略参数）；未知参数会被拒绝。不是分页工具，没有 truncated/dropped/has_more/next_cursor，也不写账本。仅 Saker 会话可用；缺 SAKER_BIN 等环境、CLI 非 0 退出、超时或取消都会返回明确错误文本，不能把错误当作当前时间。"
+const timeToolDescription = "读取 Saker 控制面的权威当前时间（只读、无参数）。调用 `$SAKER_BIN time`，返回服务端 JSON：now（RFC3339，带时区偏移）、timezone、zone、unix_ms、utc_offset_seconds。这是 Saker 控制面时钟，不是目标系统时钟；同一 Saker 项目的指挥官与执行者读到同一个时钟。它只是一次即时读数，不设置截止、不启动提醒，也不要求在每轮固定调用。参数只接受空对象 `{}`（或省略参数）；未知参数会被拒绝。不是分页工具，没有 truncated/dropped/has_more/next_cursor，也不写账本。仅 Saker 会话可用；缺 SAKER_BIN 等环境、CLI 非 0 退出、超时或取消都会返回明确错误文本，不能把错误当作当前时间。"
 
 type timeArgs struct{}
 

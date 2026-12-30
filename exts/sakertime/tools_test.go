@@ -61,6 +61,15 @@ func TestTimeToolMissingEnvironmentIsExplicit(t *testing.T) {
 	}
 }
 
+func TestTimeToolDescriptionNamesControlPlaneClockNotTargetClock(t *testing.T) {
+	description := newTimeTool(nil, time.Second).Description()
+	for _, want := range []string{"Saker 控制面", "不是目标系统时钟", "不设置截止", "不启动提醒"} {
+		if !strings.Contains(description, want) {
+			t.Fatalf("saker_time description lacks %q: %s", want, description)
+		}
+	}
+}
+
 func TestTimeToolPreservesCLIErrorText(t *testing.T) {
 	runner := func(context.Context, commandRequest) processResult {
 		return processResult{stdout: `{"stale":true}`, stderr: "error=503 time unavailable\n", exitCode: 1}
