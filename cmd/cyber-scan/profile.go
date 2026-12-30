@@ -34,6 +34,7 @@ import (
 	proxyext "github.com/chainreactors/cyber/exts/proxy"
 	ptyext "github.com/chainreactors/cyber/exts/pty"
 	sakerreadext "github.com/chainreactors/cyber/exts/sakerread"
+	sakertimeext "github.com/chainreactors/cyber/exts/sakertime"
 	sessionext "github.com/chainreactors/cyber/exts/session"
 	subagentext "github.com/chainreactors/cyber/exts/subagent"
 	tuiext "github.com/chainreactors/cyber/exts/tui"
@@ -281,6 +282,12 @@ func buildCyberScanProfile(config config) (*cyberScanProfile, error) {
 		// control group; the rest of the composition is unchanged.
 		if !toolExcluded("sakerread") {
 			values = append(values, sakerreadext.New())
+		}
+		// saker_time reads the Saker control plane's authoritative clock; it is
+		// independent of the ledger read tools and of any timer or deadline.
+		// CYBER_EXCLUDE_TOOLS=sakertime removes only this model-facing tool.
+		if !toolExcluded("sakertime") {
+			values = append(values, sakertimeext.New())
 		}
 		agentConfig := *config.Session
 		agentConfig.BaseSkills = append([]string{"cyber"}, agentConfig.BaseSkills...)

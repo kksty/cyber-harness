@@ -157,13 +157,20 @@ func TestToolDescriptionsStateTheReadContractV2(t *testing.T) {
 		playbooksToolName: {
 			"不带 id 为列表",
 			"按该意图相关词与条件匹配排序参考条目",
+			"dead_end 保留供参考，不是禁用重试",
 			"完整知识表",
 			"id 模式按 id 读取单条详情",
 			"列表首行固定 type=page",
 			"when（最多 400 字符，裁剪时 when_truncated=true）",
 			"status 是读面派生的 confirmed/candidate/retired",
 			"source_changed/content_changed",
-			"匹配行给 id、status、title、when、outcome、score、match、missing_tags、supporting_facts、source_changed/content_changed、tactic_reference",
+			"匹配行给 id、status、title、when、outcome、score、match、match_method（tags|recorded_graph）、structure_state（unspecified|matched|missing|unknown）、bindings（匹配节点 name=fact:<id>|intent:<id>，按节点名排序、逗号连接）、bindings_truncated、missing_tags、supporting_facts、source_changed/content_changed、tactic_reference",
+			"普通 tags 是检索标签、不是前提",
+			"required_tags 是全局条件，全部由当前上下文事实的 tags 满足才计固定条件分",
+			"pattern 结构 matched 且 required_tags 全满足才计固定结构分（不按节点/边数放大），unknown/missing 不加结构分",
+			"结构 matched 但缺 required_tags 时仍给 bindings，整体 match=missing",
+			"confirmed 只在读时仍成立时加权（status=confirmed 且来源与内容仍受当前支持），不按回执数或存储 status 单独加权",
+			"确认加权不绕过查询命中，也不把 missing/unknown 变成 matched",
 			"type=playbook",
 			"type=playbook_source",
 			"from_facts=id 或 id@断言版本",
@@ -305,7 +312,7 @@ var fullDescriptionBaseline = []struct {
 	{factsToolName, 7056, "b5bf8e76f575994e89b77d501529ecfd0ec1e190b2cd42858a29f46ed0904e25"},
 	{changesToolName, 1431, "664d71033697097253b1191b8218b41d87df6978d7ebf9d2bfbd5d9f6af7ce21"},
 	{readinessToolName, 2211, "d84d669a7403e42a156af7629fda176a4fe37b97297b2856130fd72417fdd1f7"},
-	{playbooksToolName, 3554, "d0f6dc3a2d9f4afa4c4ef4bfa476a4d50acba297c74ec9c0933b4e21de88a0bd"},
+	{playbooksToolName, 4680, "c2d9bf3c7fbe9c1ecfa56090081de5c17ec9833013ea5794f08887629694e7fa"},
 	{kbToolName, 3536, "e1bf156ef178364f26cbac4b65e463d3990b4e654cf8407f1425a71d64f0d031"},
 }
 
@@ -316,7 +323,7 @@ var fullDescriptionBaseline = []struct {
 // snapshot. Update together with the layered snapshot after an intentional
 // contract change.
 const (
-	layeredResidentDescriptionTotal = 11783
+	layeredResidentDescriptionTotal = 12253
 	layeredHelpDescriptionBytes     = 390
 )
 
@@ -505,6 +512,11 @@ func TestLayeredDescriptionsKeepHonestyClauses(t *testing.T) {
 		},
 		playbooksToolName: {
 			"列表行只是索引",
+			"dead_end 保留供参考、不是禁用重试",
+			"召回行输出 match_method、structure_state、bindings、bindings_truncated",
+			"required_tags 全满足才计固定条件分，普通 tags 只作检索标签、不是前提",
+			"pattern 结构 matched 且 required_tags 全满足才计固定结构分（不按规模放大），unknown/missing 不加结构分",
+			"confirmed 仅按读时仍成立的确认加权，不按回执数或存储 status",
 			"source_changed/content_changed=true 表示原确认不再被当前来源/内容支持",
 			"tactic_reference=true 只作打法参考、不是当前目标前提",
 			"历史经验，不是当前事实或前提",
