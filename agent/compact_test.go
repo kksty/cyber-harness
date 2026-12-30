@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/chainreactors/cyber/agent/prompt"
 	"github.com/chainreactors/cyber/agent/provider"
@@ -210,16 +211,19 @@ func TestSerializeMessages(t *testing.T) {
 	}
 }
 
-func TestSerializeMessagesSkipsToolResultRoleUser(t *testing.T) {
-	msgs := []*aop.Message{
-		toolResult("tc1", "some tool output"),
-	}
-	result := serializeMessages(msgs)
-	if contains(result, "[User]") {
-		t.Error("tool result should not appear as User message")
-	}
-	if !contains(result, "[Tool Result]") {
-		t.Error("tool result should appear as Tool Result")
+func TestSerializeMessagesKeepsBoundedNestedToolTextOutOfUserRole(t *testing.T) {
+	for _, role := range []string{"tool", "user"} {
+		m := toolResult("tc1", "sample text")
+		m.Role = role
+		if got := serializeMessages([]*aop.Message{m}); got != "[Tool Result]: sample text\n\n" {
+			t.Fatalf("%s result: %q", role, got)
+		}
+		m = toolResult("tc2", strings.Repeat("样本", 500)+"hidden suffix")
+		m.Role = role
+		got := serializeMessages([]*aop.Message{m})
+		if !strings.HasPrefix(got, "[Tool Result]: 样本") || !strings.HasSuffix(got, "...\n\n") || !utf8.ValidString(got) || len(got) > len("[Tool Result]: \n\n")+500 {
+			t.Fatalf("%s unbounded or missing result: %q", role, got)
+		}
 	}
 }
 

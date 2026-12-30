@@ -10,6 +10,7 @@ import (
 	"github.com/chainreactors/cyber/agent/provider"
 	aop "github.com/chainreactors/cyber/aop"
 	"github.com/chainreactors/cyber/core/telemetry"
+	coretool "github.com/chainreactors/cyber/core/tool"
 	"github.com/chainreactors/cyber/core/truncate"
 	types "github.com/chainreactors/cyber/core/types"
 )
@@ -272,11 +273,12 @@ func serializeMessages(msgs []*aop.Message) string {
 	var sb strings.Builder
 	for _, m := range msgs {
 		content := provider.MessageText(m)
+		if result := provider.MessageToolResult(m); result != nil && (m.Role == "user" || m.Role == "tool") {
+			fmt.Fprintf(&sb, "[Tool Result]: %s\n\n", truncate.Clip(coretool.ResultText(result), 500))
+			continue
+		}
 		switch m.Role {
 		case "user":
-			if provider.MessageToolResult(m) != nil {
-				continue
-			}
 			fmt.Fprintf(&sb, "[User]: %s\n\n", content)
 		case "assistant":
 			if content != "" {
