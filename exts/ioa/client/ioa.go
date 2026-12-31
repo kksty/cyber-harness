@@ -115,6 +115,30 @@ func (e *CollaborationExtension) switchSpace(ctx context.Context, space string) 
 	return nil
 }
 
+// targetActive reports whether a send to target would enter exactly one local
+// session right now. It mirrors deliver's routing: an exact session ID wins,
+// and a unique agent name maps to its route. An ambiguous name is not active:
+// deliver rejects it asynchronously, so the sender must get the saved-only
+// warning and re-address with a session ID rather than see a silent success.
+func (e *CollaborationExtension) targetActive(target string) bool {
+	target = strings.TrimSpace(target)
+	if target == "" {
+		return false
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if route := e.routes[target]; route != nil && route.start.Deliver != nil {
+		return true
+	}
+	matches := 0
+	for _, route := range e.routes {
+		if route.start.Deliver != nil && route.start.AgentName == target {
+			matches++
+		}
+	}
+	return matches == 1
+}
+
 func (e *CollaborationExtension) deliver(ctx context.Context, msg protocols.Message) error {
 	node := e.service.Client().NodeID()
 	if len(msg.Refs.Nodes) > 0 {

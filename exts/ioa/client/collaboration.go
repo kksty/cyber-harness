@@ -57,6 +57,7 @@ func (e *CollaborationExtension) Load(scope *extension.Scope) error {
 		return err
 	}
 	e.service = svc
+	svc.SetTargetActiveProbe(e.targetActive)
 	registry, err := extension.Use[*hooks.Registry](scope)
 	if err != nil {
 		return err
@@ -68,7 +69,8 @@ func (e *CollaborationExtension) Load(scope *extension.Scope) error {
 Send: ioa send <session-id-or-name> "message". Reply: add --ref-messages <message-id>.
 New messages arrive automatically. Call inbox_wait only when the current task explicitly requires waiting for future messages. Otherwise return a final response when the requested work is complete; do not wait merely because IOA is connected.
 Recover history when needed: ioa read --all [--after <message-id>].
-Redirect current work: add --interrupt; running commands continue.`))
+Redirect current work: add --interrupt; running commands continue.
+A saved record is not delivery: if no live local session accepts the target, the send JSON reply adds delivery_warning saying the message waits in IOA for a later run. A parked or finished intent is not reopened by a message. A foreground command wait is released to the background when any Inbox message arrives (the command keeps running); the message is read on the next turn.`))
 		},
 	}); err != nil {
 		return err
@@ -144,6 +146,7 @@ func (e *CollaborationExtension) Close(ctx context.Context) error {
 	}
 	if e.service != nil {
 		e.service.SetSpaceChangeHandler(nil)
+		e.service.SetTargetActiveProbe(nil)
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()

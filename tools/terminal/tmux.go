@@ -409,17 +409,20 @@ func (t *tmuxCommand) cmdWaitFor(ctx context.Context, args []string) (string, er
 			defer timer.Stop()
 			expired = timer.C
 		}
+		interrupt, arrival := ib.InterruptSignal(), ib.ArrivalSignal()
+		select {
+		case <-interrupt:
+			// An interrupt queued before the wait is also an arrival; keep its
+			// more specific reason instead of letting select choose randomly.
+			return t.waitReleased(id, ib, "interrupted")
+		default:
+		}
 		select {
 		case <-t.manager.Done(id):
-		case <-ib.InterruptSignal():
-			info, ok := t.manager.Get(id)
-			if !ok {
-				return "", fmt.Errorf("tmux session %s not found", id)
-			}
-			if info.State == proc.StateRunning {
-				t.bash.startMonitor(info, "", ib)
-				return fmt.Sprintf("%s: still running in tmux; foreground wait interrupted. Completion will arrive through Inbox.", id), nil
-			}
+		case <-interrupt:
+			return t.waitReleased(id, ib, "interrupted")
+		case <-arrival:
+			return t.waitReleased(id, ib, "released by an Inbox message")
 		case <-ctx.Done():
 			return "", ctx.Err()
 		case <-expired:
@@ -433,6 +436,19 @@ func (t *tmuxCommand) cmdWaitFor(ctx context.Context, args []string) (string, er
 	if info.State == proc.StateRunning {
 		return fmt.Sprintf("%s: still running (%s elapsed)",
 			info.ID, time.Since(info.StartedAt).Round(time.Second)), nil
+	}
+	duration := info.EndedAt.Sub(info.StartedAt).Round(time.Second)
+	return fmt.Sprintf("%s: %s (exit %d, %s)", info.ID, info.State, info.ExitStatus(), duration), nil
+}
+
+func (t *tmuxCommand) waitReleased(id string, ib inbox.Inbox, reason string) (string, error) {
+	info, ok := t.manager.Get(id)
+	if !ok {
+		return "", fmt.Errorf("tmux session %s not found", id)
+	}
+	if info.State == proc.StateRunning {
+		t.bash.startMonitor(info, "", ib)
+		return fmt.Sprintf("%s: still running in tmux; foreground wait %s. Completion will arrive through Inbox.", id, reason), nil
 	}
 	duration := info.EndedAt.Sub(info.StartedAt).Round(time.Second)
 	return fmt.Sprintf("%s: %s (exit %d, %s)", info.ID, info.State, info.ExitStatus(), duration), nil

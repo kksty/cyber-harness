@@ -12,9 +12,9 @@ The configured space is already joined. Every sent message stays in its shared h
 - Reply: `ioa send white "Agreed" --ref-messages MESSAGE_ID`. The send result contains the saved message ID.
 - Wait: call `inbox_wait`. New messages arrive automatically with their IDs; no listener, history polling, or shell sleep is needed. Keep your task running while expecting a reply.
 - Recover context: `ioa read --all --after MESSAGE_ID`. Omit `--after` for initial history; use `--message MESSAGE_ID` for a thread.
-- Redirect work: add `--interrupt` to a send. Current reasoning or foreground tmux waiting yields; the task and running commands continue. Ordinary messages already wake `inbox_wait`.
+- Redirect work: add `--interrupt` to a send. Current reasoning or foreground tmux waiting yields; the task and running commands continue. Any incoming message also releases a foreground command wait to the background (the command is not stopped) so the message can be read on the next turn. Ordinary messages already wake `inbox_wait`.
 
-Names must be unique among active Sessions on the addressed node; IDs take precedence. A saved message is not a delivery receipt. Finished child tasks cannot receive more messages. Initial subagent dispatch and final results are recorded automatically; do not duplicate them.
+Names must be unique among active Sessions on the addressed node; IDs take precedence. A saved message is not a delivery receipt. When no live session on this node accepts the target, the send result JSON gains a `delivery_warning` field saying it was saved to IOA only: it will not enter any current turn, and a parked or finished intent is not reopened. Re-read the recipient's current address and state before resending. Finished child tasks cannot receive more messages. Initial subagent dispatch and final results are recorded automatically; do not duplicate them.
 
 CLI sends and automatic lifecycle records use direct meta.version, meta.event, meta.id, meta.source and meta.target fields. Read delegation targets from meta.target.session_id and reply sources from meta.source.session_id. Do not invent protocol fields or manually duplicate automatic records. Explicit message references stay in refs.messages. Unrelated dynamic metadata keys remain available; records without meta.event do not execute.
 

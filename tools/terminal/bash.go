@@ -289,7 +289,7 @@ func (t *BashTool) Description() string {
 
 type BashArgs struct {
 	Command string `json:"command" jsonschema:"description=The command to execute in the host native shell. Built-in commands (scan, gogo, tmux, etc.) are available directly on PATH and compose with pipes, redirects, and scripts."`
-	Wait    int    `json:"wait,omitempty" jsonschema:"minimum=0,description=Foreground wait in seconds. 0 waits until completion unless interrupted by Inbox. A positive value moves a still-running command to background after that many seconds without canceling it. Interruption also releases the wait; the same tmux session continues."`
+	Wait    int    `json:"wait,omitempty" jsonschema:"minimum=0,description=Foreground wait in seconds. 0 waits until completion unless an Inbox message arrives. A positive value moves a still-running command to background after that many seconds without canceling it. An interrupting or any new Inbox message also releases the foreground wait so it can be read on the next turn; the command keeps running in the same tmux session."`
 	Timeout int    `json:"timeout,omitempty" jsonschema:"minimum=0,description=Maximum total command runtime in seconds. 0 means unlimited when explicitly provided. Omit to use the default (600s). The timeout continues to apply after a command moves to background."`
 
 	timeoutSet bool
@@ -790,10 +790,25 @@ func joinedWriter(session, extra io.Writer) io.Writer {
 
 func (t *BashTool) waitOrBackground(execution *coretool.Execution, ctx context.Context, targetInbox inbox.Inbox, wait time.Duration) *aop.ToolResult {
 	done := t.tasks.Done(execution.ID)
-	var interrupt <-chan struct{}
+	var interrupt, arrival <-chan struct{}
 	if targetInbox != nil {
 		if info, ok := t.tasks.Get(execution.ID); !ok || !isTmuxControlKind(info.Kind) {
 			interrupt = targetInbox.InterruptSignal()
+			arrival = targetInbox.ArrivalSignal()
+		}
+	}
+	if interrupt != nil {
+		// A pre-queued interrupt keeps its own reason even though the same
+		// message also closed the arrival signal.
+		select {
+		case <-interrupt:
+			if ctx.Err() != nil {
+				_ = execution.Kill()
+				<-done
+				return t.collectResult(execution)
+			}
+			return t.background(execution, targetInbox, "because an interrupting Inbox message arrived")
+		default:
 		}
 	}
 	var waitTimer *time.Timer
@@ -815,6 +830,13 @@ func (t *BashTool) waitOrBackground(execution *coretool.Execution, ctx context.C
 			return t.collectResult(execution)
 		}
 		return t.background(execution, targetInbox, "because an interrupting Inbox message arrived")
+	case <-arrival:
+		if ctx.Err() != nil {
+			_ = execution.Kill()
+			<-done
+			return t.collectResult(execution)
+		}
+		return t.background(execution, targetInbox, "because an Inbox message arrived; the command was not stopped")
 	case <-ctx.Done():
 		_ = execution.Kill()
 		<-done

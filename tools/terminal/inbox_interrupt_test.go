@@ -107,6 +107,49 @@ func TestInboxInterruptDetachesTmuxExecution(t *testing.T) {
 	}
 }
 
+func TestOrdinaryInboxMessageReleasesForegroundWaitWithoutStoppingCommand(t *testing.T) {
+	command := "sleep 2"
+	if runtime.GOOS == "windows" {
+		command = "ping -n 3 127.0.0.1"
+	}
+	bash := NewBashTool(t.TempDir(), 5, nil)
+	defer bash.Close()
+	ib := inbox.NewBuffered(16)
+	defer ib.Close()
+	ctx, cancel := context.WithCancel(inbox.ContextWithInbox(t.Context(), ib))
+	defer cancel()
+	execution, err := bash.Start(ctx, command, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := execution.ID
+	go func() {
+		time.Sleep(150 * time.Millisecond)
+		_ = ib.Push(inbox.NewUserMessage("a peer wrote while the command was running"))
+	}()
+	wait, stop := context.WithTimeout(ctx, 5*time.Second)
+	defer stop()
+	result := bash.waitOrBackground(execution, wait, ib, 0)
+	text := coretool.ResultText(result)
+	if !strings.Contains(text, "background") || !strings.Contains(text, "not stopped") || !strings.Contains(text, id) {
+		t.Fatalf("foreground result = %s", text)
+	}
+	if got := ib.Drain(); len(got) != 1 {
+		t.Fatalf("drained messages = %d, want the waiting message", len(got))
+	}
+	info, ok := bash.Manager().Get(id)
+	if !ok || info.State != proc.StateRunning {
+		t.Fatalf("ordinary message must not stop the command: %+v", info)
+	}
+	if err := execution.WaitProcessCompletion(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	info, _ = bash.Manager().Get(id)
+	if info.State != proc.StateCompleted || info.ExitStatus() != 0 {
+		t.Fatalf("command should finish normally in the same tmux session: %+v", info)
+	}
+}
+
 func TestInboxInterruptRealShellKeepsTmuxSession(t *testing.T) {
 	command := "sleep 2"
 	if runtime.GOOS == "windows" {

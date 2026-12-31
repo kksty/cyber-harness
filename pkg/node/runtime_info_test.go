@@ -77,7 +77,7 @@ func TestCommandSpecsIncludeNodeRegistryCommands(t *testing.T) {
 	if got["!tmux"] == nil || got["!tmux"].usage != "!tmux - PTY session manager" {
 		t.Fatalf("!tmux = %+v", got["!tmux"])
 	}
-	if got["!tmux"].description != "PTY session manager built into cyber. Commands can release their foreground wait on a wait deadline or an interrupting Inbox message." {
+	if got["!tmux"].description != "PTY session manager built into cyber. Commands can keep their foreground wait, or release it on a wait deadline or any non-session Inbox message." {
 		t.Fatalf("!tmux description = %q", got["!tmux"].description)
 	}
 }

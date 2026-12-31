@@ -40,23 +40,24 @@ type Service struct {
 	config Config
 	logger telemetry.Logger
 
-	client      sdkClient
-	beforeSpace func(context.Context, string) error
-	closeStore  func() error
-	closeErr    error
-	cancel      context.CancelFunc
-	retry       chan struct{}
-	loaded      bool
-	closed      bool
-	attempted   bool
-	binding     *spaceBinding
-	ready       chan struct{}
-	lifetime    context.Context
-	statusMu    sync.Mutex
-	lastError   error
-	dropped     uint64
-	queries     sync.WaitGroup
-	done        chan struct{}
+	client       sdkClient
+	beforeSpace  func(context.Context, string) error
+	targetActive func(string) bool
+	closeStore   func() error
+	closeErr     error
+	cancel       context.CancelFunc
+	retry        chan struct{}
+	loaded       bool
+	closed       bool
+	attempted    bool
+	binding      *spaceBinding
+	ready        chan struct{}
+	lifetime     context.Context
+	statusMu     sync.Mutex
+	lastError    error
+	dropped      uint64
+	queries      sync.WaitGroup
+	done         chan struct{}
 }
 
 // Resource owns one Service's client connection and registration retry. The
@@ -296,8 +297,24 @@ func (s *Service) Commands() []coretool.Command {
 	if s.client == nil || s.closed {
 		return nil
 	}
-	root := &rootCommand{beforeSpace: s.changeSpace, client: s.client, binding: s.binding, nodeName: s.config.NodeName, meta: s.config.NodeMeta}
+	root := &rootCommand{beforeSpace: s.changeSpace, client: s.client, binding: s.binding,
+		nodeName: s.config.NodeName, meta: s.config.NodeMeta, targetActive: s.hasTargetActive}
 	return root.commands()
+}
+
+// hasTargetActive reads the probe through the service on every call: extensions
+// may be loaded after the ioa command was registered (Command registration
+// happens while this Service loads, collaboration probes are installed later).
+// With no probe installed it answers true, meaning "no local knowledge, do not
+// warn", rather than guessing that the recipient is unreachable.
+func (s *Service) hasTargetActive(target string) bool {
+	s.mu.RLock()
+	probe := s.targetActive
+	s.mu.RUnlock()
+	if probe == nil {
+		return true
+	}
+	return probe(target)
 }
 
 // Close rejects new queries, cancels requests and registration, and joins them.
@@ -346,6 +363,14 @@ func (r *Resource) Close(ctx context.Context) error {
 func (s *Service) SetSpaceChangeHandler(fn func(context.Context, string) error) {
 	s.mu.Lock()
 	s.beforeSpace = fn
+	s.mu.Unlock()
+}
+
+// SetTargetActiveProbe installs the owner's local route check for send-time
+// warnings. A nil probe leaves send output unchanged for hosts without routes.
+func (s *Service) SetTargetActiveProbe(fn func(string) bool) {
+	s.mu.Lock()
+	s.targetActive = fn
 	s.mu.Unlock()
 }
 

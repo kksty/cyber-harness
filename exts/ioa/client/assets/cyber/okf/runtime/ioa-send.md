@@ -18,6 +18,14 @@ for another node. New messages arrive automatically; call `inbox_wait` to wait.
 The result contains the saved message ID. Use `--ref-messages ID` to record a
 reply link; mentioning an ID in the text alone does not create that link.
 
+A saved message is not a delivery receipt. If no live session on this node
+accepts the recipient, the result JSON gains a `delivery_warning` field: the
+record stays in IOA and will not enter any current turn. A participant address
+is read by that participant's next run, if any; a parked or finished intent is
+not reopened by a message. Re-read the current address and state before
+resending. An ordinary incoming message releases a foreground command wait to
+the background without stopping the command; the message is read next turn.
+
 For advanced messages:
 
 - `ioa send SESSION --content '{"text":"Ready"}'` accepts a JSON body.

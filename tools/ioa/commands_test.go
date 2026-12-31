@@ -244,6 +244,54 @@ func TestSendPositionalRecipientWithJSON(t *testing.T) {
 	}
 }
 
+func TestSendWarnsSavedOnlyWhenTargetHasNoLiveSession(t *testing.T) {
+	client := newFakeIOAClient(protocols.SpaceInfo{ID: knownSpaceID, Name: "my-space"})
+	root := &rootCommand{client: client, binding: &spaceBinding{}, nodeName: "tester",
+		targetActive: func(target string) bool { return target == "live-session" }}
+	cmds := root.commands()
+	joinSpace(t, cmds)
+
+	testOutput.Reset(nil)
+	if err := findSubCmd(t, cmds, "send").Execute(context.Background(), []string{"pt_in_parked", "hello"}); err != nil {
+		t.Fatalf("ioa send: %v", err)
+	}
+	object := decodeSendResult(t, testOutput.Captured())
+	warning, _ := object["delivery_warning"].(string)
+	if !strings.Contains(warning, "no running session on this node uniquely accepts") ||
+		!strings.Contains(warning, "saved to IOA only") || !strings.Contains(warning, "parked or finished intent") {
+		t.Fatalf("inactive recipient must get a saved-only delivery_warning field, got: %+v", object)
+	}
+	if id, _ := object["id"].(string); id == "" {
+		t.Fatalf("adding delivery_warning must keep the saved message id: %+v", object)
+	}
+
+	testOutput.Reset(nil)
+	if err := findSubCmd(t, cmds, "send").Execute(context.Background(), []string{"live-session", "hello"}); err != nil {
+		t.Fatalf("ioa send live: %v", err)
+	}
+	if object := decodeSendResult(t, testOutput.Captured()); object["delivery_warning"] != nil {
+		t.Fatalf("a live session target must not warn: %+v", object)
+	}
+
+	testOutput.Reset(nil)
+	root.targetActive = nil
+	if err := findSubCmd(t, cmds, "send").Execute(context.Background(), []string{"pt_in_parked", "hello"}); err != nil {
+		t.Fatalf("ioa send without probe: %v", err)
+	}
+	if object := decodeSendResult(t, testOutput.Captured()); object["delivery_warning"] != nil {
+		t.Fatalf("a host without a local route probe must not guess: %+v", object)
+	}
+}
+
+func decodeSendResult(t *testing.T, out string) map[string]any {
+	t.Helper()
+	var object map[string]any
+	if err := json.Unmarshal([]byte(out), &object); err != nil {
+		t.Fatalf("ioa send must return one valid JSON object: %v\n%s", err, out)
+	}
+	return object
+}
+
 func TestSendWithoutSpace(t *testing.T) {
 	cmds := NewCommands(newFakeIOAClient(), "tester", nil)
 	testOutput.Reset(nil)

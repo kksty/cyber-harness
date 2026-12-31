@@ -17,6 +17,7 @@ type Inbox interface {
 	Push(msg Message) error
 	Drain() []Message
 	InterruptSignal() <-chan struct{}
+	ArrivalSignal() <-chan struct{}
 	Close()
 	Closed() bool
 	Len() int
@@ -37,14 +38,16 @@ func (h *ProducerHandle) Done() {
 }
 
 type Buffered struct {
-	mu          sync.Mutex
-	buf         []Message
-	capacity    int
-	closed      bool
-	notify      chan struct{}
-	interrupt   chan struct{}
-	interrupted bool
-	producers   map[string]struct{}
+	mu           sync.Mutex
+	buf          []Message
+	capacity     int
+	closed       bool
+	notify       chan struct{}
+	interrupt    chan struct{}
+	interrupted  bool
+	arrival      chan struct{}
+	arrivalReady bool
+	producers    map[string]struct{}
 }
 
 func NewBuffered(capacity int) *Buffered {
@@ -56,6 +59,7 @@ func NewBuffered(capacity int) *Buffered {
 		capacity:  capacity,
 		notify:    make(chan struct{}),
 		interrupt: make(chan struct{}),
+		arrival:   make(chan struct{}),
 		producers: make(map[string]struct{}),
 	}
 }
@@ -87,6 +91,13 @@ func (b *Buffered) Push(msg Message) error {
 	if msg.Interrupt && !b.interrupted {
 		b.interrupted = true
 		close(b.interrupt)
+	}
+	// Session monitor output/completion notices describe work already owned by
+	// this turn. They must not release a foreground wait that is awaiting that
+	// same work; only messages from outside the session do.
+	if !b.arrivalReady && msg.Origin != OriginSession {
+		b.arrivalReady = true
+		close(b.arrival)
 	}
 	if wasEmpty {
 		b.wakeLocked()
@@ -122,6 +133,10 @@ func (b *Buffered) Drain() []Message {
 		b.interrupt = make(chan struct{})
 		b.interrupted = false
 	}
+	if b.arrivalReady {
+		b.arrival = make(chan struct{})
+		b.arrivalReady = false
+	}
 	if len(b.buf) == 0 {
 		return nil
 	}
@@ -142,6 +157,16 @@ func (b *Buffered) InterruptSignal() <-chan struct{} {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	return b.interrupt
+}
+
+// ArrivalSignal closes when a non-session message has been admitted since the
+// last Drain. Cooperative waits can release without cancelling their work when
+// such a message arrives; the message itself is only consumed at the next turn.
+// OriginSession monitor output/completion notices do not signal.
+func (b *Buffered) ArrivalSignal() <-chan struct{} {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.arrival
 }
 
 func needsSort(msgs []Message) bool {

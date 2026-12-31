@@ -1,6 +1,7 @@
 package ioa
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -80,11 +81,12 @@ func (root *rootCommand) commands() []coretool.Command {
 // to the ioa instance's client CLI (go-flags based) with the bound space
 // injected; space keeps cyber's current-space binding semantics.
 type rootCommand struct {
-	beforeSpace func(context.Context, string) error
-	client      protocols.ClientAPI
-	binding     *spaceBinding
-	nodeName    string
-	meta        map[string]any
+	beforeSpace  func(context.Context, string) error
+	client       protocols.ClientAPI
+	binding      *spaceBinding
+	nodeName     string
+	meta         map[string]any
+	targetActive func(string) bool
 }
 
 func (c *rootCommand) Usage() string {
@@ -100,7 +102,11 @@ The configured space is already joined. New messages arrive automatically.
 Call the inbox_wait tool to wait; no polling or extra listener is needed.
 Names are local to a node; use --ref-nodes ID to address another node.
 The current session is set automatically as the sender. Its Session ID cannot be the local recipient.
-Send returns a saved message ID, not a delivery receipt.
+Send returns a saved message ID, not a delivery receipt. If no live session on this node accepts
+the target, the result JSON gains a delivery_warning field: the record was saved to IOA only and
+will not enter any current turn. A participant address waits for that participant's next run; a
+parked or finished intent is not reopened or started by a message. Re-read the current address and
+state before resending.
 
 Advanced: send --content JSON; send <protocol> --help; read --help;
 space list|nodes|topics. Reference: cyber://skills/ioa/SKILL.md`
@@ -201,7 +207,35 @@ func (c *rootCommand) dispatchCLI(ctx context.Context, execution *coretool.Execu
 	if args[0] == "send" {
 		client = sessionSender{ClientAPI: c.client, source: operation.InvocationFromContext(ctx).SessionID, target: target, interrupt: delivery.Interrupt}
 	}
-	return ioaclient.Dispatch(ctx, client, c.nodeName, opts, parser.Active, execution.Stdout)
+	warnSavedOnly := args[0] == "send" && target != "" && strings.TrimSpace(opts.Send.RefNodes) == "" &&
+		c.targetActive != nil && !c.targetActive(target)
+	if !warnSavedOnly {
+		return ioaclient.Dispatch(ctx, client, c.nodeName, opts, parser.Active, execution.Stdout)
+	}
+	var result bytes.Buffer
+	if err := ioaclient.Dispatch(ctx, client, c.nodeName, opts, parser.Active, &result); err != nil {
+		return err
+	}
+	note := fmt.Sprintf("no running session on this node uniquely accepts %q. The message was saved to IOA only: it will not enter any current turn. A participant address (e.g. pt_in_x) is read by that participant's next run, if any; a parked or finished intent is not started or reopened by a message. If several sessions share a name, use the exact session ID from /participants. Re-read the recipient's current address and state before resending.", target)
+	// Keep the SDK's reply parseable: agents can read delivery_warning from the
+	// same JSON object instead of choking on a plain-text line after it.
+	var object map[string]any
+	decoder := json.NewDecoder(bytes.NewReader(result.Bytes()))
+	decoder.UseNumber()
+	if err := decoder.Decode(&object); err == nil && object != nil {
+		object["delivery_warning"] = note
+		encoded, err := json.MarshalIndent(object, "", "  ")
+		if err != nil {
+			return err
+		}
+		_, err = execution.Stdout.Write(append(encoded, '\n'))
+		return err
+	}
+	if _, err := execution.Stdout.Write(result.Bytes()); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(execution.Stdout, "\nwarning: %s\n", note)
+	return err
 }
 
 // runSpace handles join (ioa CLI positional syntax) plus cyber's

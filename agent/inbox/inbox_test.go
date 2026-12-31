@@ -244,6 +244,56 @@ func TestProducerRegistration(t *testing.T) {
 	}
 }
 
+func TestArrivalSignalClosesForAnyMessageAndRearmsOnDrain(t *testing.T) {
+	b := NewBuffered(4)
+	defer b.Close()
+	closed := func(ch <-chan struct{}) bool {
+		select {
+		case <-ch:
+			return true
+		default:
+			return false
+		}
+	}
+	if closed(b.ArrivalSignal()) {
+		t.Fatal("a fresh inbox must not report an arrival")
+	}
+	if err := b.Push(NewUserMessage("ordinary")); err != nil {
+		t.Fatal(err)
+	}
+	if !closed(b.ArrivalSignal()) {
+		t.Fatal("an ordinary message must close the arrival signal")
+	}
+	if closed(b.InterruptSignal()) {
+		t.Fatal("an ordinary message must not become an interrupt")
+	}
+	b.Drain()
+	if closed(b.ArrivalSignal()) || closed(b.InterruptSignal()) {
+		t.Fatal("Drain must rearm both signals")
+	}
+	output := NewMessage(OriginSession, "user", "<session_output id=\"s1\">progress</session_output>")
+	output.Priority = PriorityLow
+	if err := b.Push(output); err != nil {
+		t.Fatal(err)
+	}
+	if closed(b.ArrivalSignal()) || closed(b.InterruptSignal()) {
+		t.Fatal("a session monitor output notice must not release or interrupt a foreground wait")
+	}
+	b.Drain()
+	m := NewUserMessage("urgent")
+	m.Interrupt = true
+	if err := b.Push(m); err != nil {
+		t.Fatal(err)
+	}
+	if !closed(b.ArrivalSignal()) || !closed(b.InterruptSignal()) {
+		t.Fatal("an interrupt is also an arrival")
+	}
+	b.Drain()
+	if closed(b.ArrivalSignal()) || closed(b.InterruptSignal()) {
+		t.Fatal("Drain after an interrupt must rearm both signals")
+	}
+}
+
 func TestBufferedWaitWhileActiveReturnsWhenProducersFinish(t *testing.T) {
 	b := NewBuffered(1)
 	producer := b.RegisterProducer("task")

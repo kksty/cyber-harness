@@ -183,6 +183,30 @@ func TestRoutingRejectsOtherNodesAndAmbiguousDefaults(t *testing.T) {
 	<-got
 }
 
+func TestTargetActiveFollowsLiveSessionRoutes(t *testing.T) {
+	e := NewCollaboration(CollaborationOptions{})
+	deliver := func(context.Context, inbox.Message) error { return nil }
+	e.routes["s1"] = &sessionRoute{start: agenthooks.SessionEvent{SessionID: "s1", AgentName: "named", Deliver: deliver}}
+	e.routes["s2"] = &sessionRoute{start: agenthooks.SessionEvent{SessionID: "s2", AgentName: "named", Deliver: deliver}}
+	if !e.targetActive("s1") {
+		t.Fatal("a live session id must be reported active")
+	}
+	if e.targetActive("named") {
+		t.Fatal("an ambiguous name is rejected by deliver, so it must not look active")
+	}
+	if e.targetActive("pt_in_parked") {
+		t.Fatal("a participant address with no local route must not look active")
+	}
+	e.routes["s2"].start.Deliver = nil
+	if !e.targetActive("named") {
+		t.Fatal("a now unique name must be reported active")
+	}
+	e.routes["s1"].start.Deliver = nil
+	if e.targetActive("s1") {
+		t.Fatal("a route without a delivery hook must not look active")
+	}
+}
+
 func TestInboxHandoffUsesMessageIDAsStableHandoffID(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()

@@ -2,6 +2,7 @@ package ioa
 
 import (
 	"context"
+	"encoding/json"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -11,6 +12,27 @@ import (
 
 	"github.com/chainreactors/cyber/core/telemetry"
 )
+
+func TestServiceCommandsObserveProbeInstalledAfterCommandRegistration(t *testing.T) {
+	resource := New(Config{RegisterCommands: true}, nil)
+	if err := resource.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resource.Close(context.Background()) }()
+	commands := resource.Service.Commands()
+	resource.Service.SetTargetActiveProbe(func(string) bool { return false })
+	testOutput.Reset(nil)
+	if err := findSubCmd(t, commands, "send").Execute(context.Background(), []string{"pt_in_x", "hello"}); err != nil {
+		t.Fatalf("ioa send: %v", err)
+	}
+	var object map[string]any
+	if err := json.Unmarshal([]byte(testOutput.Captured()), &object); err != nil {
+		t.Fatalf("send result must stay one JSON object: %v\n%s", err, testOutput.Captured())
+	}
+	if object["delivery_warning"] == nil {
+		t.Fatalf("a probe installed after Commands() was snapshotted never reached the registered command: %+v", object)
+	}
+}
 
 func TestServiceReturnsCommandDeclarationsWithoutOwningARegistry(t *testing.T) {
 	var calls atomic.Int32
