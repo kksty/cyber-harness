@@ -279,6 +279,45 @@ func TestRunWithEvalStopsWhenEvaluatorDeclinesToContinue(t *testing.T) {
 	}
 }
 
+// Next-round input is written by the evaluator, not the operator. Without a
+// provenance marker the executor can treat it as a new operator instruction
+// and act as if the feedback carried new authority.
+func TestRunWithEvalMarksFeedbackAsEvaluatorNotOperator(t *testing.T) {
+	agentProvider := &scriptedProvider{responses: []*provider.ChatCompletionResponse{
+		{Choices: []provider.Choice{{Message: provider.TextMessage("assistant", "done")}}},
+		{Choices: []provider.Choice{{Message: provider.TextMessage("assistant", "done")}}},
+	}}
+	verdictProvider := &scriptedProvider{responses: []*provider.ChatCompletionResponse{
+		verdictResponse(false, true, "round 1"),
+		verdictResponse(true, false, "achieved"),
+	}}
+
+	_, verdict, err := RunWithEval(context.Background(), evalAgent(agentProvider),
+		NewLoopConfigWithInput(verdictProvider, "test", nil, evaluatorTestPrompts{}, agent.TextInput("start the task"), "finish the task", ""))
+	if err != nil {
+		t.Fatalf("RunWithEval() error = %v", err)
+	}
+	if verdict == nil || !verdict.Pass {
+		t.Fatalf("verdict = %+v, want pass", verdict)
+	}
+	if len(agentProvider.prompts) == 0 {
+		t.Fatal("agent provider received no user message")
+	}
+	if first := agentProvider.prompts[0]; strings.Contains(first, evaluatorFeedbackHeader) {
+		t.Fatalf("initial task input was marked as evaluator feedback: %q", first)
+	}
+	last := agentProvider.prompts[len(agentProvider.prompts)-1]
+	if !strings.Contains(last, "Goal evaluator feedback") {
+		t.Fatalf("evaluator feedback did not name its source: %q", last)
+	}
+	if !strings.Contains(last, "not an operator instruction") {
+		t.Fatalf("evaluator feedback did not disclaim operator authority: %q", last)
+	}
+	if !strings.Contains(last, "keep going") {
+		t.Fatalf("evaluator feedback text missing from next round input: %q", last)
+	}
+}
+
 // The ceiling is the backstop for an evaluator that never stops.
 func TestRunWithEvalStopsAtRoundCeiling(t *testing.T) {
 	agentProvider := &fixedProvider{response: &provider.ChatCompletionResponse{

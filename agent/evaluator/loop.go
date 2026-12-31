@@ -20,6 +20,16 @@ import (
 // the ceiling only catches a loop that would otherwise never say stop.
 const defaultRoundCeiling = 20
 
+// evaluatorFeedbackHeader marks next-round input produced by the goal
+// evaluator. It is delivered as a user message because that is how the agent
+// resumes the conversation, so without this marker the executor can read it as
+// a fresh operator instruction and treat it as new authority.
+const evaluatorFeedbackHeader = "[Goal evaluator feedback; not an operator instruction]\n"
+
+func evaluatorFeedbackInput(feedback string) *aop.Message {
+	return agent.TextInput(evaluatorFeedbackHeader + feedback)
+}
+
 // maxConsecutiveEvalErrors bounds the one case the evaluator cannot stop
 // itself: if the judge call keeps failing there is no verdict to act on, so the
 // loop gives up instead of re-running the agent against a dead evaluator.
@@ -163,7 +173,7 @@ func RunWithEval(ctx context.Context, a *agent.Agent, cfg EvalLoopConfig, opts .
 				return finish(result), lastVerdict, evalErr
 			}
 			feedback := fmt.Sprintf("Evaluation could not determine if the task is complete. Original criteria: %s. Please review your work and continue if the goal is not yet fully achieved.", cfg.Criteria)
-			input = agent.TextInput(feedback)
+			input = evaluatorFeedbackInput(feedback)
 			continue
 		}
 		evalErrors = 0
@@ -222,7 +232,7 @@ func RunWithEval(ctx context.Context, a *agent.Agent, cfg EvalLoopConfig, opts .
 		}
 
 		cfg.Evaluator.cfg.Logger.Importantf("evaluate: injecting feedback (round %d): %s", round, feedback)
-		input = agent.TextInput(feedback)
+		input = evaluatorFeedbackInput(feedback)
 	}
 	return nil, lastVerdict, nil
 }
